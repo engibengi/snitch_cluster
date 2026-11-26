@@ -122,24 +122,26 @@ typedef enum {
  * @brief Length, in 64-bit words, from which the automatic functions use the
  *        eight compute cores instead of one.
  * @details Measured with `vector_*_crossover_latency_l1` (lengths 1 to 24
- *          words, FP64 to FP8): the first length from which the eight-core
- *          function is no slower than the one-core function, rounded up to one
- *          value for the class (the loss is 2 to 3 cycles in a narrow window at
- *          worst). The general functions pay for the partial last word (done by
- *          the single core), so their threshold is higher than the padded
- *          ones. See paper_notes/ELEMENTWISE_LATENCY.md, section 8.
- *          Measured crossovers: simple ops padded 11 to 15, general 14 to 18;
- *          division 4, general 4 to 5; axpy FP64 padded 13, general 14; packed
- *          axpy padded 9, general 13 to 17.
+ *          words, FP64 to FP8, whole and with a partial word, data that is
+ *          not zero: division is faster on zeros), after the partial-word
+ *          change of 2026-11-25 (see snrt_vec_tail_store()). The value of a
+ *          class is the threshold with the fewest cycles lost, summed over all
+ *          the measured lengths and precisions of the class, against always
+ *          picking the faster of the one-core and eight-core functions. Losses
+ *          left (cycles, summed over about 100 lengths): simple ops general
+ *          237 (the best value, 20, would save 45 of them: the curve is flat
+ *          from 16 to 21), padded 2; division 22 and 0; axpy FP64 0; packed
+ *          axpy general 174, padded 9. The general functions are irregular
+ *          with a partial word: on eight cores it is done by a core that has
+ *          no whole word, for free, while there are fewer than 8 words (a
+ *          crossover of 2 to 6 words), and after the whole words of one core
+ *          from 8 words on. See paper_notes/ELEMENTWISE_LATENCY.md, section 11.
  */
 SNRT_VEC_INLINE size_t snrt_vec_min_words_multicore(snrt_vec_cost_class_t cls,
                                                precision_t precision,
                                                bool padded) {
-    if (cls == SNRT_VEC_COST_DIV) return padded ? 4 : 5;
-    if (cls == SNRT_VEC_COST_AXPY) {
-        if (precision == FP64) return padded ? 13 : 15;
-        return padded ? 9 : 13;
-    }
+    if (cls == SNRT_VEC_COST_DIV) return 4;
+    if (cls == SNRT_VEC_COST_AXPY) return precision == FP64 ? 13 : 6;
     return padded ? 13 : 16;
 }
 
@@ -295,41 +297,59 @@ typedef uint32_t __attribute__((may_alias, aligned(4))) snrt_u32_alias;
 typedef uint16_t __attribute__((may_alias, aligned(2))) snrt_u16_alias;
 
 /**
- * @brief Copy the first @p bytes (0 to 7) bytes of a vector's partial last word
- *        into a word that is otherwise zero, so the partial word can be
- *        processed like a whole one without reading outside the vector.
- * @details Straight-line code (a four-byte, a two-byte and a one-byte copy,
- *          each taken if its bit is set in @p bytes), with no function call.
- *          A call to memcpy would make the whole function non-leaf, and the
- *          compiler would then save and restore a dozen registers at every
- *          call, even when there is no partial word. In the cycle trace of the
- *          dot product that was 26 of the 74 instructions of a call.
+ * @brief The first @p bytes (1 to 7) bytes of a vector's partial last word, in
+ *        a word that is otherwise zero, so the partial word can be processed
+ *        like a whole one (the dot product: the zero lanes add nothing).
+ * @details The whole aligned word is read with two integer loads (the vector
+ *          is eight-byte aligned and in L1, so the word exists and reading it
+ *          has no effect), the bytes after the vector are masked off, and the
+ *          two halves are stored into @p word. No branch: with a constant
+ *          precision most of the masks fold (FP32: bytes is always 4). It
+ *          replaced a copy of 4, 2 and 1 bytes, each taken if its bit is set
+ *          in @p bytes (2026-11-25). No function call: a call to memcpy would
+ *          make the whole function non-leaf, and the compiler would then save
+ *          and restore a dozen registers at every call, even when there is no
+ *          partial word.
  * @param word Output, eight-byte aligned.
- * @param src Pointer to the bytes, four-byte aligned.
+ * @param src Pointer to the partial word, eight-byte aligned, in L1.
+ * @param bytes Bytes of the partial word that belong to the vector, 1 to 7.
  */
 SNRT_VEC_INLINE void snrt_vec_tail_load(uint64_t* word, const void* src,
                                         size_t bytes) {
-    uint8_t* d = (uint8_t*)word;
-    const uint8_t* s = (const uint8_t*)src;
-    ((uint32_t*)word)[0] = 0;
-    ((uint32_t*)word)[1] = 0;
-    if (bytes & 4) {
-        *(snrt_u32_alias*)d = *(const snrt_u32_alias*)s;
-        d += 4;
-        s += 4;
-    }
-    if (bytes & 2) {
-        *(snrt_u16_alias*)d = *(const snrt_u16_alias*)s;
-        d += 2;
-        s += 2;
-    }
-    if (bytes & 1) *d = *s;
+    const uint32_t lo = ((const snrt_u32_alias*)src)[0];
+    const uint32_t hi = ((const snrt_u32_alias*)src)[1];
+    const uint32_t bits = (uint32_t)bytes * 8;
+    // bits < 32: keep the low `bits` bits of lo; otherwise all of lo and the
+    // low bits - 32 of hi.
+    const uint32_t lo_mask = bits >= 32 ? ~0u : (1u << bits) - 1;
+    const uint32_t hi_mask = bits > 32 ? (1u << (bits - 32)) - 1 : 0u;
+    ((snrt_u32_alias*)word)[0] = lo & lo_mask;
+    ((snrt_u32_alias*)word)[1] = hi & hi_mask;
 }
 
 /**
  * @brief Copy the first @p bytes (0 to 7) bytes of a word to a vector's partial
- *        last word: the inverse of snrt_vec_tail_load(), so that nothing
- *        outside the vector is written.
+ *        last word, so that nothing outside the vector is written.
+ * @details The element-wise functions compute the partial last word whole:
+ *          they read the input words whole, straight from the vectors (no
+ *          temporary copy), because the vectors are eight-byte aligned and in
+ *          L1, so the whole word exists and reading it has no effect. The lanes
+ *          after the n-th element are computed from whatever follows the
+ *          vector and thrown away here. The partial word is also computed
+ *          BEFORE the whole words: its loads, operation and store to the
+ *          temporary word go into the FPU queue, and the integer loads that
+ *          read the result back (here) come after the stream, so the FPU
+ *          latency of the partial word overlaps the stream set-up instead of
+ *          stalling the core. Its instructions must not use ft0 to ft2 (the
+ *          stream registers: the streams are turned on while the FPU may still
+ *          be executing them), hence the clobbers in the word macros.
+ *          Measured (2026-11-25, warm, up to 256 words), against copying the
+ *          inputs into zero-padded temporary words after the stream: a call
+ *          with a partial word is 17 to 67 cycles faster on one core (median
+ *          FP32 22, FP16 33, FP8 36) and 5 to 70 on eight; a call on whole
+ *          words 2 to 9 faster (the second fence, SNRT_VEC_FINAL_FENCE()).
+ *          The dot product still loads its partial word through
+ *          snrt_vec_tail_load(): its sum needs the zeros.
  * @param dst Pointer to the bytes, four-byte aligned.
  * @param word Source, eight-byte aligned.
  */
@@ -349,6 +369,23 @@ SNRT_VEC_INLINE void snrt_vec_tail_store(void* dst, const uint64_t* word,
     }
     if (bytes & 1) *d = *s;
 }
+
+/**
+ * @brief The fence at the end of an element-wise function, after its last FP
+ *        store.
+ * @details With FREP it is empty: snrt_vec_stream_end() has already waited for
+ *          the stream, and the partial word, if any, is read back from its
+ *          temporary word by integer loads, which the core holds until the FP
+ *          store to that address has retired (its consistency address queue,
+ *          `caq` in snitch.sv). A second fence cost 4 to 5 cycles per call.
+ *          Without FREP the words are stored by fsd, which nothing waits for:
+ *          a real fence.
+ */
+#ifdef SNRT_SUPPORTS_FREP
+#define SNRT_VEC_FINAL_FENCE() ((void)0)
+#else
+#define SNRT_VEC_FINAL_FENCE() snrt_fpu_fence()
+#endif
 
 /**
  * @brief Wait for the FP pipeline to drain and turn the streams off.

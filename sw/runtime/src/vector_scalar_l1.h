@@ -93,7 +93,7 @@ typedef enum {
         "fsd %[o], 0(%[out]) \n"                           \
         : [ v ] "=&f"(v), [ o ] "=&f"(o)                   \
         : [ in ] "r"(in), [ out ] "r"(out), [ s ] "f"(scalar) \
-        : "memory")
+        : "ft0", "ft1", "ft2", "memory")
 
 // Expands to a switch on `precision` (in the caller) that applies the macro ASM
 // to the instruction of that precision: instr_64, instr_32, instr_16, instr_8.
@@ -242,9 +242,9 @@ SNRT_VEC_INLINE void snrt_vs_word(snrt_vs_op_t op, precision_t precision,
  *          and so on (stride cores * 8 bytes). The cores then read and write
  *          different banks of the memory at the same time, and the split costs
  *          shifts and a mask, no division. The elements after the last whole
- *          word (the partial word), if any, go to the core whose turn it is,
- *          through a zero-padded temporary word, so no memory outside the n
- *          elements is read or written.
+ *          word (the partial word), if any, go to the core whose turn it is: its
+ *          input word is read whole (it is aligned and in L1), and only the
+ *          bytes of the n elements are written (snrt_vec_tail_store()).
  *
  *          With padded set, n is a number of WORDS, the last of which may be
  *          partial: the caller has made room for the whole word, so there is
@@ -274,6 +274,14 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
 
     const double scalar = snrt_vs_load(s, precision);
 
+    // The partial word is the next one in the turns. It is computed first, as
+    // in snrt_vv_impl() (see snrt_vec_tail_store()).
+    const size_t tail_offset = words * sizeof(uint64_t);
+    uint64_t out;
+    if (tail_here)
+        snrt_vs_word(op, precision, (const uint8_t*)a + tail_offset, &out,
+                     scalar);
+
     if (count > 0) {
         const size_t offset = core * sizeof(uint64_t);
         const size_t stride = sizeof(uint64_t) << cores_log2;
@@ -289,17 +297,10 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
 #endif
     }
 
-    // The partial word is the next one in the turns.
-    if (tail_here) {
-        uint64_t in, out;
-        const size_t bytes = tail * (size_t)precision;
-        const size_t offset = words * sizeof(uint64_t);
-        snrt_vec_tail_load(&in, (const uint8_t*)a + offset, bytes);
-        snrt_vs_word(op, precision, &in, &out, scalar);
-        snrt_vec_tail_store((uint8_t*)c + offset, &out, bytes);
-    }
-
-    snrt_fpu_fence();
+    if (tail_here)
+        snrt_vec_tail_store((uint8_t*)c + tail_offset, &out,
+                            tail * (size_t)precision);
+    SNRT_VEC_FINAL_FENCE();
     return true;
 }
 
@@ -322,9 +323,9 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
  * @details c[i] = a[i] + *s for i in [0, n). Whole 64-bit words are processed
  *          by an SSR/FREP loop (FP64 uses scalar fadd.d; FP32, FP16 and FP8 use
  *          the packed vfadd.r, which uses the low lane of the scalar register
- *          for every lane). Elements that do not fill a whole word are
- *          processed through a zero-padded temporary word, so no memory outside
- *          the n elements is read or written.
+ *          for every lane). The last, partial word, if any, is computed whole:
+ *          the input word is read whole (it is aligned and in L1), and only
+ *          the bytes of the n elements are written.
  * @param a Pointer to the first input element.
  * @param s Pointer to the scalar: one element of the selected precision.
  * @param c Pointer to the first output element.
@@ -638,9 +639,10 @@ SNRT_VEC_INLINE bool snrt_vs_mul_padded_auto_l1(const void* a, const void* s,
  *         without accessing the buffers. FP8 is not supported: the FP backend
  *         has no FP8 divider (vfdiv.b, vfdiv.r.b and the scalar fdiv.b are not
  *         usable).
- * @note The last, partial word is padded with zeros, so the unused lanes
- *       compute 0 / *s. This can set the FP exception flags (for example
- *       0 / 0 if *s is zero), but the padding lanes are never stored.
+ * @note The last, partial word is computed whole, so the lanes after the
+ *       n-th element divide whatever follows the vector in memory by *s.
+ *       This can set the FP exception flags, but those lanes are never
+ *       stored.
  * @note Parameters, preconditions and the other notes: as in
  *       snrt_vs_add_core_l1().
  */

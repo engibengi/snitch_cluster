@@ -12,9 +12,10 @@
 // Every compute core calls every function with the same arguments. The result
 // of the automatic function is compared, byte by byte over the n elements, with
 // the reference. Lengths: 0 to 24 words (both sides of every threshold: the
-// thresholds are between 4 and 16 words, see words_list), each whole and with the largest
-// partial word (data that needs padding; for the padded function the buffers
-// have room for the whole word) so both kinds of data are tested. Also checked:
+// thresholds are between 4 and 16 words, see words_list), each whole and with
+// the largest partial word (data that needs padding; for the padded function
+// the buffers have room for the whole word) so both kinds of data are tested.
+// Also checked:
 // the general function writes nothing after the n elements, and the padded
 // function nothing after the last word. The errors are counted per precision,
 // function, path taken (one core or eight, as chosen by the library) and kind
@@ -30,9 +31,10 @@
 #define CAP 608
 #define SENTINEL 0xA5
 
-// Around every threshold: division 4 (padded) and 5, packed axpy 9 and 13,
-// the simple operations and FP64 axpy 13 to 16.
-static const unsigned words_list[] = {0, 1, 3, 4, 5, 8, 9, 12, 13, 15, 16, 17, 24};
+// Around every threshold: division 4, packed axpy 6, the simple operations
+// and FP64 axpy 13 (padded) and 16.
+static const unsigned words_list[] = {0,  1,  3,  4,  5,  6,  7,  8,
+                                      9,  12, 13, 15, 16, 17, 24};
 #define NW (sizeof(words_list) / sizeof(words_list[0]))
 static const precision_t precs[] = {FP64, FP32, FP16, FP8};
 static const char* pnames[] = {"FP64", "FP32", "FP16", "FP8"};
@@ -58,7 +60,8 @@ static void clear(uint8_t* p) {
     for (unsigned i = 0; i < CAP / 8; ++i) q[i] = 0xA5A5A5A5A5A5A5A5ull;
 }
 
-// Not inlined: a run-time precision (the dispatcher).
+// Not inlined: the precision is a run-time value here (the library code of
+// every precision is inlined in this function).
 __attribute__((noinline)) static void run_case(precision_t prec, unsigned n,
                                                unsigned w, bool padded) {
     const bool compute = snrt_is_compute_core();
@@ -184,8 +187,8 @@ int main() {
            TEST_NAME);
     printf("               general auto                              padded "
            "auto\n");
-    printf("         1 core: whole  partial   8 cores: whole  partial   1 core: "
-           "whole  partial   8 cores: whole  partial\n");
+    printf("         1 core: whole  partial   8 cores: whole  partial   "
+           "1 core: whole  partial   8 cores: whole  partial\n");
     for (unsigned pi = 0; pi < 4; ++pi) {
         if (TEST_SKIP_FP8 && precs[pi] == FP8) continue;
         printf("  %-5s", pnames[pi]);
