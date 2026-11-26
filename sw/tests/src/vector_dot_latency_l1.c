@@ -9,24 +9,30 @@
 // hand as one single function, with the precision and the accumulation mode
 // fixed in the code (no run-time choice, no helper functions, no partial-word
 // path). The difference between the two is what the generic structure of the
-// library costs: the run-time dispatch on the precision and the mode, the
-// helpers (if the compiler does not inline them) and the generic function
-// prologue. It is measured for every configuration.
+// library costs: the run-time choice on the precision and the mode (when they
+// are not constants), the helpers (if the compiler does not inline them) and
+// the generic function prologue. It is measured for every configuration.
 //
 // Lengths are given in 64-bit words, so the same row means the same amount of
 // data in every precision (n = words * elements per word). A few rows add a
 // partial word (the tail) of one element or of the largest partial size.
 // For every configuration the table has the columns:
 //   tail:   elements in the partial last word (0 if none);
-//   single: cycles of snrt_vec_dot_core_l1 on one core (timed on core 0);
+//   single: cycles of snrt_vec_dot_core_l1 on one core (timed on core 0),
+//           precision and accumulation constants (how the library is meant
+//           to be called);
 //   hand:   cycles of the hand-written single function (whole words only);
 //   diff:   single minus hand: the cost of the library's generic structure;
 //   extra:  single minus the words, that is, the cycles beyond one cycle per
 //           word, which is the best that the two streams allow;
 //   multi:  cycles of snrt_vec_dot_l1 as seen by core 0, with all the compute
-//           cores working, including the barriers and the combine.
+//           cores working, including the barriers and the combine (constants);
+//   singleR, multiR: the same two calls with the precision and the
+//           accumulation known only at run time (read from memory): the code
+//           of every configuration is then inlined at the call. For reference:
+//           the library has no run-time dispatch since 2026-11-24.
 //
-// The data is not initialized: the values do not change the timing.
+// The data are 0x3C bytes: normal numbers in every format.
 
 #include "snrt.h"
 #include "vector_reduce_l1.h"
@@ -226,9 +232,22 @@ static uint32_t time_hand(unsigned c, const void* a, const void* b, void* res,
 }
 
 // Cycles of one call of the single-core function (after a warm-up call that
-// fills the instruction cache).
-static uint32_t time_single(const void* a, const void* b, void* res, size_t n,
-                            precision_t prec, snrt_acc_t acc) {
+// fills the instruction cache), precision and accumulation constants.
+template <precision_t P, snrt_acc_t A>
+__attribute__((noinline)) static uint32_t time_single(const void* a,
+                                                      const void* b, void* res,
+                                                      size_t n) {
+    snrt_vec_dot_core_l1(a, b, res, n, P, A);
+    const uint32_t t0 = snrt_mcycle();
+    snrt_vec_dot_core_l1(a, b, res, n, P, A);
+    const uint32_t t1 = snrt_mcycle();
+    return t1 - t0;
+}
+
+// The same with the configuration known only at run time.
+__attribute__((noinline)) static uint32_t time_single_rt(
+    const void* a, const void* b, void* res, size_t n, precision_t prec,
+    snrt_acc_t acc) {
     snrt_vec_dot_core_l1(a, b, res, n, prec, acc);
     const uint32_t t0 = snrt_mcycle();
     snrt_vec_dot_core_l1(a, b, res, n, prec, acc);
@@ -237,10 +256,22 @@ static uint32_t time_single(const void* a, const void* b, void* res, size_t n,
 }
 
 // Cycles of one call of the multicore function, seen by core 0. Every core
-// calls it, and they start together.
-static uint32_t time_multi(const void* a, const void* b, void* res,
-                           void* scratch, size_t n, precision_t prec,
-                           snrt_acc_t acc) {
+// calls it, and they start together. Constants.
+template <precision_t P, snrt_acc_t A>
+__attribute__((noinline)) static uint32_t time_multi(const void* a,
+                                                     const void* b, void* res,
+                                                     void* scratch, size_t n) {
+    snrt_vec_dot_l1(a, b, res, scratch, n, P, A);  // warm-up
+    snrt_cluster_hw_barrier();
+    const uint32_t t0 = snrt_mcycle();
+    snrt_vec_dot_l1(a, b, res, scratch, n, P, A);
+    const uint32_t t1 = snrt_mcycle();
+    return t1 - t0;
+}
+
+__attribute__((noinline)) static uint32_t time_multi_rt(
+    const void* a, const void* b, void* res, void* scratch, size_t n,
+    precision_t prec, snrt_acc_t acc) {
     snrt_vec_dot_l1(a, b, res, scratch, n, prec, acc);  // warm-up
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
@@ -249,6 +280,16 @@ static uint32_t time_multi(const void* a, const void* b, void* res,
     return t1 - t0;
 }
 
+// The configuration c (index into cfgs) as constants: one case per
+// configuration.
+#define DOT_BY_CFG(c, F, ...)                                     \
+    ((c) == 0   ? F<FP64, SNRT_ACC_SAME>(__VA_ARGS__)             \
+     : (c) == 1 ? F<FP32, SNRT_ACC_SAME>(__VA_ARGS__)             \
+     : (c) == 2 ? F<FP16, SNRT_ACC_SAME>(__VA_ARGS__)             \
+     : (c) == 3 ? F<FP16, SNRT_ACC_WIDE>(__VA_ARGS__)             \
+     : (c) == 4 ? F<FP8, SNRT_ACC_SAME>(__VA_ARGS__)              \
+                : F<FP8, SNRT_ACC_WIDE>(__VA_ARGS__))
+
 int main() {
     // Every core must make the same allocation calls in the same order.
     void* a = snrt_l1_alloc_cluster_local(MAXW * sizeof(uint64_t) + 8, 8);
@@ -256,6 +297,17 @@ int main() {
     void* res = snrt_l1_alloc_cluster_local(16, 8);
     void* scratch =
         snrt_l1_alloc_cluster_local(snrt_vec_reduce_scratch_bytes(), 8);
+
+    // Data: 0x3C bytes, normal numbers in every format.
+    if (snrt_is_compute_core()) {
+        const unsigned core = snrt_cluster_core_idx();
+        const unsigned cores = snrt_cluster_compute_core_num();
+        for (unsigned i = core; i < MAXW + 1; i += cores) {
+            ((volatile uint64_t*)a)[i] = 0x3C3C3C3C3C3C3C3Cull;
+            ((volatile uint64_t*)b)[i] = 0x3C3C3C3C3C3C3C3Cull;
+        }
+    }
+    snrt_cluster_hw_barrier();
 
     const Cfg cfgs[6] = {
         {FP64, SNRT_ACC_SAME, "FP64"},
@@ -274,6 +326,14 @@ int main() {
         uint32_t single[NROWS];
         uint32_t hand[NROWS];
         uint32_t multi[NROWS];
+        uint32_t single_rt[NROWS];
+        uint32_t multi_rt[NROWS];
+        // The configuration as a run-time value (not a constant to the
+        // compiler).
+        volatile precision_t prec_v = k->prec;
+        volatile snrt_acc_t acc_v = k->acc;
+        const precision_t prec_rt = prec_v;
+        const snrt_acc_t acc_rt = acc_v;
 
         for (unsigned r = 0; r < NROWS; ++r) {
             int valid;
@@ -285,7 +345,8 @@ int main() {
             // Single core: core 0 only; the others wait.
             snrt_cluster_hw_barrier();
             if (core0) {
-                single[r] = time_single(a, b, res, n, k->prec, k->acc);
+                single[r] = DOT_BY_CFG(c, time_single, a, b, res, n);
+                single_rt[r] = time_single_rt(a, b, res, n, prec_rt, acc_rt);
                 hand[r] = (has_hand(c) && tail == 0)
                               ? time_hand(c, a, b, res, rows_list[r].words)
                               : 0;
@@ -293,12 +354,15 @@ int main() {
             snrt_cluster_hw_barrier();
 
             // Multicore: every core calls it.
-            multi[r] = time_multi(a, b, res, scratch, n, k->prec, k->acc);
+            multi[r] = DOT_BY_CFG(c, time_multi, a, b, res, scratch, n);
+            multi_rt[r] =
+                time_multi_rt(a, b, res, scratch, n, prec_rt, acc_rt);
         }
 
         if (core0) {
             printf("\n%s\n", k->name);
-            printf("  words  tail  single   hand   diff  extra   multi\n");
+            printf("  words  tail  single   hand   diff  extra   multi | "
+                   "singleR  multiR\n");
             for (unsigned r = 0; r < NROWS; ++r) {
                 int valid;
                 const unsigned tail = tail_elems(rows_list[r].tail_kind, lanes,
@@ -311,9 +375,10 @@ int main() {
                            (int)single[r] - (int)hand[r]);
                 else
                     printf("      -      -");
-                printf("  %5d  %6u\n",
+                printf("  %5d  %6u | %7u  %6u\n",
                        (int)single[r] - (int)rows_list[r].words,
-                       (unsigned)multi[r]);
+                       (unsigned)multi[r], (unsigned)single_rt[r],
+                       (unsigned)multi_rt[r]);
             }
         }
         snrt_cluster_hw_barrier();

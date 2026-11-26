@@ -14,7 +14,7 @@
 //    the vector as it is, the padded function gets it padded by the caller to
 //    one more word (words + 1). These are the rows that show what padding
 //    saves for a vector that needs it.
-// The data is not initialized: the values do not change the timing.
+// The data are 0x3C bytes: normal numbers in every format.
 
 #include "snrt.h"
 #include "vector_reduce_l1.h"
@@ -129,8 +129,8 @@ int main() {
         volatile uint64_t* pa = (volatile uint64_t*)a;
         volatile uint64_t* pb = (volatile uint64_t*)b;
         for (unsigned i = core; i < MAXW; i += cores) {
-            pa[i] = 0;
-            pb[i] = 0;
+            pa[i] = 0x3C3C3C3C3C3C3C3Cull;  // normal numbers in every format
+            pb[i] = 0x3C3C3C3C3C3C3C3Cull;
         }
     }
     snrt_cluster_hw_barrier();

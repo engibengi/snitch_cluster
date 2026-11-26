@@ -46,10 +46,11 @@
 //            lib1 and pad8 with lib8 on the tail rows: that is the gain.
 // A call is a separate non-inlined function in all columns, so the call
 // overhead is the same in all of them. Each cell is the mean of REPS calls
-// after one warm-up call. The data is not initialized: timing does not depend
-// on it. The three vectors are allocated one after the other, 2064 words apart
-// (16 modulo 32 banks, the distance that has no bank conflicts between
-// streams); the program prints the distances it actually got.
+// after one warm-up call. The data are 0x3C bytes, normal numbers in every
+// precision (the divider is faster on zeros). The three vectors are allocated
+// one after the other, 2064 words apart (16 modulo 32 banks, the distance that
+// has no bank conflicts between streams); the program prints the distances it
+// actually got.
 
 #include "snrt.h"
 #include "vector_vector_l1.h"
@@ -307,11 +308,79 @@ __attribute__((noinline)) static unsigned time_multi(F f) {
     return (t1 - t0 + REPS / 2) / REPS;
 }
 
+#ifdef LAT_COLD
+// Cold instruction cache: one call at a time, each after making the code cold
+// on the calling cores, mean of COLD_REPS calls. Two levels:
+//   COLD_EVICT: the code is still in the shared instruction cache of the
+//     cluster, but not in the core's own buffer (8 lines of 64 bytes, replaced
+//     round robin): 256 nops (16 lines) run first and push every older line
+//     out. Models a layer that runs after other code on the cluster.
+//   COLD_FLUSH: fence.i, which empties the core's buffer and the whole shared
+//     instruction cache (snitch_icache_l0.sv and
+//     snitch_icache_lookup_parallel.sv): the code comes from main memory.
+//     Models the first run of a kernel.
+// The timed window starts at the read of the cycle counter, so it also holds
+// the few instructions of the call itself (the same in every column).
+#define COLD_REPS 2
+enum { COLD_EVICT = 1, COLD_FLUSH = 2 };
+
+template <int KIND>
+SNRT_VEC_INLINE void make_cold() {
+    if (KIND == COLD_FLUSH)
+        asm volatile("fence.i" ::: "memory");
+    else
+        asm volatile(".rept 256\n nop\n .endr" ::: "memory");
+}
+
+// One core (core 0); the other cores wait at the barrier the caller places.
+template <int KIND, typename F>
+__attribute__((noinline)) static unsigned time_single_cold(F f) {
+    uint32_t total = 0;
+    for (int r = 0; r < COLD_REPS; ++r) {
+        make_cold<KIND>();
+        const uint32_t t0 = snrt_mcycle();
+        f();
+        const uint32_t t1 = snrt_mcycle();
+        total += t1 - t0;
+    }
+    return (total + COLD_REPS / 2) / COLD_REPS;
+}
+
+// Every core: each makes its own code cold, then a barrier, then the timed call
+// and a barrier (the time until all cores are done).
+template <int KIND, typename F>
+__attribute__((noinline)) static unsigned time_multi_cold(F f) {
+    uint32_t total = 0;
+    for (int r = 0; r < COLD_REPS; ++r) {
+        make_cold<KIND>();
+        snrt_cluster_hw_barrier();
+        const uint32_t t0 = snrt_mcycle();
+        f();
+        snrt_cluster_hw_barrier();
+        const uint32_t t1 = snrt_mcycle();
+        total += t1 - t0;
+    }
+    return (total + COLD_REPS / 2) / COLD_REPS;
+}
+#endif
+
 typedef struct {
     unsigned words;
     unsigned tail_kind;  // 0 none, 1 one element, 2 the largest partial word
 } Row;
 
+#ifdef LAT_ROWS_FINE
+// Crossover rows: every length from 1 to 24 words (where one core stops being
+// faster than eight), and partial-word rows (1 element, and the largest partial
+// word) at some of them, for the general functions.
+static const Row rows_list[] = {
+    {1, 0},  {2, 0},  {3, 0},  {4, 0},  {5, 0},  {6, 0},  {7, 0},  {8, 0},
+    {9, 0},  {10, 0}, {11, 0}, {12, 0}, {13, 0}, {14, 0}, {15, 0}, {16, 0},
+    {17, 0}, {18, 0}, {19, 0}, {20, 0}, {21, 0}, {22, 0}, {23, 0}, {24, 0},
+    {2, 1},  {4, 1},  {6, 1},  {8, 1},  {10, 1}, {12, 1}, {14, 1}, {16, 1},
+    {20, 1}, {2, 2},  {4, 2},  {6, 2},  {8, 2},  {10, 2}, {12, 2}, {14, 2},
+    {16, 2}, {20, 2}};
+#else
 // Lengths: powers of two, and lengths that do not divide evenly among the eight
 // cores (the slowest core decides the time of the eight-core call), with and
 // without a partial last word.
@@ -321,6 +390,7 @@ static const Row rows_list[] = {
     {1024, 0}, {2048, 0},
     {9, 1},   {9, 2},    {16, 1},   {16, 2},   {100, 1}, {100, 2},
     {1024, 1}, {1024, 2}};
+#endif
 #define NROWS (sizeof(rows_list) / sizeof(rows_list[0]))
 
 template <precision_t P, op_t OP>
@@ -384,10 +454,72 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
     if (core0) printf("\n");
 }
 
+#ifdef LAT_COLD
+// The cold table: the library functions and the hand-written baselines, one
+// call each with a cold instruction cache (see COLD_EVICT and COLD_FLUSH).
+template <precision_t P, op_t OP, int KIND>
+static void table_cold(const char* pname, const char* opname, const uint8_t* a,
+                       const uint8_t* b, uint8_t* c, const void* s) {
+    const size_t lanes = 8 / (size_t)P;
+    const int core0 = snrt_cluster_core_idx() == 0;
+    if (core0)
+        printf("%s %s, cold instruction cache: %s\n  words tail   lib1  "
+               "hand1   pad1 |   lib8 hand8i   pad8 |   auto  pauto\n",
+               pname, opname,
+               KIND == COLD_FLUSH ? "flushed (fence.i, code from main memory)"
+                                  : "evicted (code in the shared cache only)");
+    for (unsigned r = 0; r < NROWS; ++r) {
+        const unsigned words = rows_list[r].words;
+        if (words > LAT_MAX_WORDS) continue;
+        const unsigned kind = rows_list[r].tail_kind;
+        if (kind && lanes == 1) continue;
+        if (kind == 2 && lanes == 2) continue;
+        const unsigned tail = kind == 0   ? 0
+                              : kind == 1 ? 1
+                                          : (unsigned)lanes - 1;
+        const size_t n = words * lanes + tail;
+        const size_t pwords = words + (tail ? 1 : 0);
+
+        unsigned t_lib1 = 0, t_hand1 = 0, t_pad1 = 0;
+        if (core0) {
+            t_lib1 = time_single_cold<KIND>(
+                [&] { lib1<P, OP>(a, b, c, s, n); });
+            t_hand1 = time_single_cold<KIND>(
+                [&] { hand1<P, OP>(a, b, c, s, pwords); });
+            t_pad1 = time_single_cold<KIND>(
+                [&] { pad1<P, OP>(a, b, c, s, pwords); });
+        }
+        snrt_cluster_hw_barrier();
+        const unsigned t_lib8 =
+            time_multi_cold<KIND>([&] { lib8<P, OP>(a, b, c, s, n); });
+        const unsigned t_h8i =
+            time_multi_cold<KIND>([&] { hand8i<P, OP>(a, b, c, s, pwords); });
+        const unsigned t_pad8 =
+            time_multi_cold<KIND>([&] { pad8<P, OP>(a, b, c, s, pwords); });
+        const unsigned t_auto =
+            time_multi_cold<KIND>([&] { autoG<P, OP>(a, b, c, s, n); });
+        const unsigned t_pauto =
+            time_multi_cold<KIND>([&] { autoP<P, OP>(a, b, c, s, pwords); });
+        if (core0) {
+            printf("  %5u %4u  %5u  %5u  %5u", words, tail, t_lib1, t_hand1,
+                   t_pad1);
+            printf(" |  %5u  %5u  %5u |  %5u  %5u\n", t_lib8, t_h8i, t_pad8,
+                   t_auto, t_pauto);
+        }
+    }
+    if (core0) printf("\n");
+}
+#endif
+
 template <precision_t P>
 static void all_ops(const char* pname, const uint8_t* a, const uint8_t* b,
                     uint8_t* c, const void* s) {
+#ifdef LAT_COLD
+    table_cold<P, LAT_FAMILY, COLD_EVICT>(pname, LAT_NAME, a, b, c, s);
+    table_cold<P, LAT_FAMILY, COLD_FLUSH>(pname, LAT_NAME, a, b, c, s);
+#else
     table<P, LAT_FAMILY>(pname, LAT_NAME, a, b, c, s);
+#endif
 }
 
 int main() {
@@ -402,13 +534,17 @@ int main() {
     if (snrt_is_compute_core()) {
         volatile uint64_t* pa = (volatile uint64_t*)a;
         volatile uint64_t* pb = (volatile uint64_t*)b;
+        // Bytes 0x3C: a normal number in every format (FP8 1.0, FP16 about
+        // 1.06, FP32 about 0.0115, FP64 about 1.6e-18). Not zeros: the divider
+        // is faster on zero operands (about 15%, measured 2026-11-24).
+        const uint64_t v = 0x3C3C3C3C3C3C3C3Cull;
         for (unsigned i = core; i < SPACING; i += cores) {
-            pa[i] = 0;
-            pb[i] = 0;
+            pa[i] = v;
+            pb[i] = v;
         }
         if (core == 0) {
-            ((volatile uint64_t*)s)[0] = 0;
-            ((volatile uint64_t*)s)[1] = 0;
+            ((volatile uint64_t*)s)[0] = v;
+            ((volatile uint64_t*)s)[1] = v;
         }
     }
     snrt_cluster_hw_barrier();
@@ -418,9 +554,19 @@ int main() {
         const int ab = (int)(((intptr_t)b - (intptr_t)a) / 8);
         const int bc = (int)(((intptr_t)c - (intptr_t)b) / 8);
         printf("Element-wise operations on L1 data: cycles per call "
-               "(mean of %d)\na at 0x%x (bank %u), b - a = %d words (mod 32: "
+#ifdef LAT_COLD
+               "(cold instruction cache, mean of %d single calls)\na at"
+#else
+               "(mean of %d)\na at"
+#endif
+               " 0x%x (bank %u), b - a = %d words (mod 32: "
                "%d), c - b = %d words (mod 32: %d)\n\n",
-               REPS, (unsigned)(uintptr_t)a,
+#ifdef LAT_COLD
+               COLD_REPS,
+#else
+               REPS,
+#endif
+               (unsigned)(uintptr_t)a,
                (unsigned)(((uintptr_t)a >> 3) & 31), ab, ab & 31, bc, bc & 31);
     }
     all_ops<FP64>("FP64", a, b, c, s);
