@@ -15,4 +15,6 @@
 #define LAT_MULTI(a, b, c, s, n, p) snrt_vs_max_l1(a, s, c, n, p)
 #define LAT_PCORE(a, b, c, s, n, p) snrt_vs_max_padded_core_l1(a, s, c, n, p)
 #define LAT_PMULTI(a, b, c, s, n, p) snrt_vs_max_padded_l1(a, s, c, n, p)
+#define LAT_AUTO(a, b, c, s, n, p) snrt_vs_max_auto_l1(a, s, c, n, p)
+#define LAT_PAUTO(a, b, c, s, n, p) snrt_vs_max_padded_auto_l1(a, s, c, n, p)
 #include "latency_elementwise_common.h"

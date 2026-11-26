@@ -6,8 +6,9 @@
 // test defines: LAT_NAME, LAT_FAMILY (OP_VV, OP_VS, OP_AXPY), LAT_SKIP_FP8,
 // LAT_MAX_WORDS (longest row, shorter for the slow operations), LAT_I64 ...
 // LAT_I8 (the instruction of the hand-written loops, per precision) and
-// LAT_CORE, LAT_MULTI, LAT_PCORE, LAT_PMULTI (the calls of the library: general
-// and padded, one core and eight, as macros of (a, b, c, s, n, p)).
+// LAT_CORE, LAT_MULTI, LAT_PCORE, LAT_PMULTI, LAT_AUTO, LAT_PAUTO (the calls of
+// the library: general and padded, one core, eight, automatic, as macros of
+// (a, b, c, s, n, p)).
 //
 // It is the measurement that comes before rebuilding these functions, as it was
 // done for the dot product (vector_dot_latency_l1.c): how much of a call is
@@ -35,6 +36,10 @@
 //   hand8i:  hand-written, 8 cores, interleaved (core c takes the words c,
 //            c + 8, ...: a stream with a stride of 8 words), the split that
 //            removed the bank conflicts of the dot product.
+//   auto, pauto: the automatic functions (one core below the threshold of
+//            snrt_vec_min_words_multicore(), eight above), general and padded:
+//            they should follow the smaller of lib1 and lib8 (pad1 and pad8),
+//            plus the cost of the choice.
 //   pad1, pad8: the caller-padded library functions on one core and on eight
 //            (the length is given in words, the partial last word of the tail
 //            rows counts as a word, and no tail code runs). Compare pad1 with
@@ -249,6 +254,22 @@ __attribute__((noinline)) static void pad1(const uint8_t* a, const uint8_t* b,
     LAT_PCORE(a, b, c, s, words, P);
 }
 
+// The automatic functions (one core below the threshold, eight above), general
+// and padded.
+template <precision_t P, op_t OP>
+__attribute__((noinline)) static void autoG(const uint8_t* a, const uint8_t* b,
+                                            uint8_t* c, const void* s,
+                                            size_t n) {
+    LAT_AUTO(a, b, c, s, n, P);
+}
+
+template <precision_t P, op_t OP>
+__attribute__((noinline)) static void autoP(const uint8_t* a, const uint8_t* b,
+                                            uint8_t* c, const void* s,
+                                            size_t words) {
+    LAT_PAUTO(a, b, c, s, words, P);
+}
+
 template <precision_t P, op_t OP>
 __attribute__((noinline)) static void pad8(const uint8_t* a, const uint8_t* b,
                                            uint8_t* c, const void* s,
@@ -309,7 +330,7 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
     const int core0 = snrt_cluster_core_idx() == 0;
     if (core0)
         printf("%s %s\n  words tail   lib1   libR  hand1 |   lib8 hand8c "
-               "hand8i |   pad1   pad8\n",
+               "hand8i |   pad1   pad8 |   auto  pauto\n",
                pname, opname);
     for (unsigned r = 0; r < NROWS; ++r) {
         const unsigned words = rows_list[r].words;
@@ -319,7 +340,9 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
         // The largest partial word is lanes - 1 elements: for FP32 that is one
         // element, the same row as kind 1.
         if (kind == 2 && lanes == 2) continue;
-        const unsigned tail = kind == 0 ? 0 : kind == 1 ? 1 : (unsigned)lanes - 1;
+        const unsigned tail = kind == 0   ? 0
+                              : kind == 1 ? 1
+                                          : (unsigned)lanes - 1;
         const size_t n = words * lanes + tail;
         volatile precision_t pv = P;  // not a constant to the compiler
         const precision_t prun = pv;
@@ -342,6 +365,10 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
         snrt_cluster_hw_barrier();
         const unsigned t_pad8 =
             time_multi([&] { pad8<P, OP>(a, b, c, s, pwords); });
+        const unsigned t_auto =
+            time_multi([&] { autoG<P, OP>(a, b, c, s, n); });
+        const unsigned t_pauto =
+            time_multi([&] { autoP<P, OP>(a, b, c, s, pwords); });
         const unsigned t_lib8 =
             time_multi([&] { lib8<P, OP>(a, b, c, s, n); });
         const unsigned t_h8c =
@@ -351,7 +378,7 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
         if (core0) {
             printf("  %5u %4u  %5u  %5u ", words, tail, t_lib1, t_libR);
             printf(" %5u |  %6u %6u %6u", t_hand1, t_lib8, t_h8c, t_h8i);
-            printf(" | %6u %6u\n", t_pad1, t_pad8);
+            printf(" | %6u %6u | %6u %6u\n", t_pad1, t_pad8, t_auto, t_pauto);
         }
     }
     if (core0) printf("\n");
