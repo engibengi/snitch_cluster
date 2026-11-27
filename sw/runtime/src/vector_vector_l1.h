@@ -84,7 +84,7 @@ typedef enum {
 // Hardware loop over three streams: ft2 = instruction(ft0, ft1). ft0 and ft1
 // stream the two source vectors and ft2 streams the destination.
 // Expects `words` in the caller.
-#define SNRT_VV_STREAM_ASM(instruction)                    \
+#define SNRT_VV_LOOP_ASM(instruction)                      \
     asm volatile(                                          \
         "frep.o %[n_frep], 1, 0, 0 \n"                     \
         instruction " ft2, ft0, ft1 \n"                    \
@@ -104,33 +104,13 @@ typedef enum {
         : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out) \
         : "ft0", "ft1", "ft2", "memory")
 
-// Expands to a switch on `precision` (in the caller) that applies the macro ASM
-// to the instruction of that precision: instr_64, instr_32, instr_16, instr_8.
-#define SNRT_VV_BY_PRECISION(ASM, instr_64, instr_32, instr_16, instr_8) \
-    switch (precision) {                                                 \
-        case FP64:                                                       \
-            ASM(instr_64);                                               \
-            break;                                                       \
-        case FP32:                                                       \
-            ASM(instr_32);                                               \
-            break;                                                       \
-        case FP16:                                                       \
-            ASM(instr_16);                                               \
-            break;                                                       \
-        case FP8:                                                        \
-            ASM(instr_8);                                                \
-            break;                                                       \
-        default:                                                         \
-            break;                                                       \
-    }
-
 /**
  * @brief Check that an operation exists for a precision.
  * @details Every operation exists for every precision, except division in FP8
  *          (the FP backend has no FP8 divider).
  */
 SNRT_VEC_INLINE bool snrt_vv_supported(snrt_vv_op_t op, precision_t precision) {
-    if (!snrt_vec_precision_valid(precision)) return false;
+    if (!snrt_vec_is_valid_precision(precision)) return false;
     if (op == SNRT_VV_DIV && precision == FP8) return false;
     return true;
 }
@@ -140,46 +120,46 @@ SNRT_VEC_INLINE bool snrt_vv_supported(snrt_vv_op_t op, precision_t precision) {
  * @details This and snrt_vv_word() hold the instruction of every operation and
  *          precision, in one table each. FP64 has one lane and uses the scalar
  *          instruction; the other precisions use the packed one.
- * @pre The streams are set up (snrt_vec_stream_begin_2in()) and words > 0.
+ * @pre The streams are set up (snrt_vec_stream_init_2in_1out()) and words > 0.
  */
-SNRT_VEC_INLINE void snrt_vv_stream(snrt_vv_op_t op, precision_t precision,
-                                    size_t words) {
+SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
+                                  size_t words) {
     switch (op) {
         case SNRT_VV_ADD:
-            SNRT_VV_BY_PRECISION(SNRT_VV_STREAM_ASM, "fadd.d", "vfadd.s",
-                                 "vfadd.h", "vfadd.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fadd.d",
+                                      "vfadd.s", "vfadd.h", "vfadd.b");
             break;
         case SNRT_VV_SUB:
-            SNRT_VV_BY_PRECISION(SNRT_VV_STREAM_ASM, "fsub.d", "vfsub.s",
-                                 "vfsub.h", "vfsub.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fsub.d",
+                                      "vfsub.s", "vfsub.h", "vfsub.b");
             break;
         case SNRT_VV_MUL:
-            SNRT_VV_BY_PRECISION(SNRT_VV_STREAM_ASM, "fmul.d", "vfmul.s",
-                                 "vfmul.h", "vfmul.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmul.d",
+                                      "vfmul.s", "vfmul.h", "vfmul.b");
             break;
         case SNRT_VV_DIV:
             // No FP8 here: vfdiv.b is not supported (see snrt_vv_supported).
             switch (precision) {
                 case FP64:
-                    SNRT_VV_STREAM_ASM("fdiv.d");
+                    SNRT_VV_LOOP_ASM("fdiv.d");
                     break;
                 case FP32:
-                    SNRT_VV_STREAM_ASM("vfdiv.s");
+                    SNRT_VV_LOOP_ASM("vfdiv.s");
                     break;
                 case FP16:
-                    SNRT_VV_STREAM_ASM("vfdiv.h");
+                    SNRT_VV_LOOP_ASM("vfdiv.h");
                     break;
                 default:
                     break;
             }
             break;
         case SNRT_VV_MIN:
-            SNRT_VV_BY_PRECISION(SNRT_VV_STREAM_ASM, "fmin.d", "vfmin.s",
-                                 "vfmin.h", "vfmin.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmin.d",
+                                      "vfmin.s", "vfmin.h", "vfmin.b");
             break;
         case SNRT_VV_MAX:
-            SNRT_VV_BY_PRECISION(SNRT_VV_STREAM_ASM, "fmax.d", "vfmax.s",
-                                 "vfmax.h", "vfmax.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmax.d",
+                                      "vfmax.s", "vfmax.h", "vfmax.b");
             break;
     }
 }
@@ -197,16 +177,16 @@ SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
     double x, y, o;
     switch (op) {
         case SNRT_VV_ADD:
-            SNRT_VV_BY_PRECISION(SNRT_VV_WORD_ASM, "fadd.d", "vfadd.s",
-                                 "vfadd.h", "vfadd.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fadd.d",
+                                      "vfadd.s", "vfadd.h", "vfadd.b");
             break;
         case SNRT_VV_SUB:
-            SNRT_VV_BY_PRECISION(SNRT_VV_WORD_ASM, "fsub.d", "vfsub.s",
-                                 "vfsub.h", "vfsub.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fsub.d",
+                                      "vfsub.s", "vfsub.h", "vfsub.b");
             break;
         case SNRT_VV_MUL:
-            SNRT_VV_BY_PRECISION(SNRT_VV_WORD_ASM, "fmul.d", "vfmul.s",
-                                 "vfmul.h", "vfmul.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmul.d",
+                                      "vfmul.s", "vfmul.h", "vfmul.b");
             break;
         case SNRT_VV_DIV:
             // No FP8 here: vfdiv.b is not supported (see snrt_vv_supported).
@@ -225,12 +205,12 @@ SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
             }
             break;
         case SNRT_VV_MIN:
-            SNRT_VV_BY_PRECISION(SNRT_VV_WORD_ASM, "fmin.d", "vfmin.s",
-                                 "vfmin.h", "vfmin.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmin.d",
+                                      "vfmin.s", "vfmin.h", "vfmin.b");
             break;
         case SNRT_VV_MAX:
-            SNRT_VV_BY_PRECISION(SNRT_VV_WORD_ASM, "fmax.d", "vfmax.s",
-                                 "vfmax.h", "vfmax.b");
+            SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmax.d",
+                                      "vfmax.s", "vfmax.h", "vfmax.b");
             break;
     }
 }
@@ -243,9 +223,9 @@ SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
                                    const void* a, const void* b, void* c,
                                    size_t words, size_t stride_bytes) {
 #ifdef SNRT_SUPPORTS_FREP
-    snrt_vec_stream_begin_2in_strided(a, b, c, words, stride_bytes);
-    snrt_vv_stream(op, precision, words);
-    snrt_vec_stream_end();
+    snrt_vec_stream_init_2in_1out(a, b, c, words, stride_bytes);
+    snrt_vv_loop(op, precision, words);
+    snrt_vec_stream_deinit();
 #else
     for (size_t i = 0; i < words; ++i)
         snrt_vv_word(op, precision, (const uint8_t*)a + i * stride_bytes,
@@ -261,9 +241,22 @@ SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
  *          and so on (stride cores * 8 bytes). The cores then read and write
  *          different banks of the memory at the same time, and the split costs
  *          shifts and a mask, no division. The elements after the last whole
- *          word (the partial word), if any, go to the core whose turn it is: its
- *          input words are read whole (they are aligned and in L1), and only
- *          the bytes of the n elements are written (snrt_vec_tail_store()).
+ *          word (the partial word), if any, go to the core whose turn it is.
+ *
+ *          The partial word is computed whole: its input words are read
+ *          straight from the vectors (no temporary copy), because the vectors
+ *          are eight-byte aligned and in L1, so the whole word exists and
+ *          reading it has no effect. The lanes after the n-th element are
+ *          computed from whatever follows the vector and thrown away: only the
+ *          bytes of the n elements are written (snrt_vec_tail_store()). It is
+ *          also computed BEFORE the whole words: its loads, operation and store
+ *          to a temporary word go into the FPU queue, and the integer loads
+ *          that read the result back come after the stream, so its FPU latency
+ *          overlaps the stream set-up. Its instructions must not use ft0 to ft2
+ *          (the streams are switched on while the FPU may still be executing
+ *          them), hence the clobbers in the word macros. snrt_vs_impl() and
+ *          snrt_vv_axpy_impl() do the same. Measurements:
+ *          paper_notes/ELEMENTWISE_LATENCY.md, section 11.
  *
  *          With padded set, n is a number of WORDS, the last of which may be
  *          partial: the caller has made room for the whole word, so there is
@@ -285,13 +278,13 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
     const size_t words = padded ? n : n >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
-    const size_t mask = ((size_t)1 << cores_log2) - 1;
 
     // Words core, core + cores, ... below `words`.
+    const size_t mask = ((size_t)1 << cores_log2) - 1;
     const size_t count = words > core ? ((words - core - 1) >> cores_log2) + 1
                                       : 0;
     // The partial word is the next one in the turns. It is computed first
-    // (see snrt_vec_tail_store()): its result is read back only after the
+    // (see the description above): its result is read back only after the
     // whole words.
     const bool tail_here = tail > 0 && (words & mask) == core;
     const size_t tail_offset = words * sizeof(uint64_t);
@@ -314,9 +307,8 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
     return true;
 }
 
-#undef SNRT_VV_STREAM_ASM
+#undef SNRT_VV_LOOP_ASM
 #undef SNRT_VV_WORD_ASM
-#undef SNRT_VV_BY_PRECISION
 
 //==============================================================================
 // Public functions
@@ -431,10 +423,10 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        false);
 }
 
 /**
@@ -445,10 +437,10 @@ SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_add_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        true);
 }
 
 //------------------------------------------------------------------------------
@@ -529,10 +521,10 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        false);
 }
 
 /**
@@ -543,10 +535,10 @@ SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        true);
 }
 
 //------------------------------------------------------------------------------
@@ -627,10 +619,10 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        false);
 }
 
 /**
@@ -641,10 +633,10 @@ SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        true);
 }
 
 //------------------------------------------------------------------------------
@@ -732,10 +724,10 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision,
-                                                false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision, false),
+        false);
 }
 
 /**
@@ -746,10 +738,9 @@ SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_div_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision,
-                                                true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision, true), true);
 }
 
 //------------------------------------------------------------------------------
@@ -833,10 +824,10 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        false);
 }
 
 /**
@@ -847,10 +838,10 @@ SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_min_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        true);
 }
 
 //------------------------------------------------------------------------------
@@ -934,10 +925,10 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_l1(const void* a, const void* b,
  */
 SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, false),
-                        false);
+    return snrt_vv_impl(
+        SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        false);
 }
 
 /**
@@ -948,10 +939,10 @@ SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
 SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vv_impl(SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
-                        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n,
-                                                precision, true),
-                        true);
+    return snrt_vv_impl(
+        SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        true);
 }
 
 //------------------------------------------------------------------------------
@@ -978,7 +969,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 
 // FP64: ft2 = ft0 * scalar + ft1, one fused instruction per word. Expects
 // `words` and `scalar` in the caller.
-#define SNRT_AXPY_STREAM_FP64_ASM()                                       \
+#define SNRT_AXPY_LOOP_FP64_ASM()                                         \
     asm volatile(                                                         \
         "frep.o %[n_frep], 1, 0, 0 \n"                                    \
         "fmadd.d ft2, ft0, %[s], ft1 \n"                                  \
@@ -990,7 +981,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 // ft2 = (ft0 * scalar) + ft1, with temporaries ft3 ... ft6. The reads of ft0
 // and ft1 and the writes of ft2 are in stream order. Expects `groups` and
 // `scalar` in the caller.
-#define SNRT_AXPY_STREAM_GROUPS_ASM(mul, add)                             \
+#define SNRT_AXPY_LOOP_GROUPS_ASM(mul, add)                               \
     asm volatile(                                                         \
         "frep.o %[n_frep], 8, 0, 0 \n"                                    \
         mul " ft3, ft0, %[s] \n"                                          \
@@ -1007,7 +998,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 
 // Packed: one word per iteration, `rem` iterations (the words that do not
 // fill a group). Expects `rem` and `scalar` in the caller.
-#define SNRT_AXPY_STREAM_REST_ASM(mul, add)                               \
+#define SNRT_AXPY_LOOP_REST_ASM(mul, add)                                 \
     asm volatile(                                                         \
         "frep.o %[n_frep], 2, 0, 0 \n"                                    \
         mul " ft3, ft0, %[s] \n"                                          \
@@ -1061,19 +1052,19 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 
 /**
  * @brief Run the hardware loops of axpy over the streams.
- * @pre The three streams are set up (snrt_vec_stream_begin_2in(x, y, z,
+ * @pre The three streams are set up (snrt_vec_stream_init_2in_1out(x, y, z,
  *      words)) and words > 0.
  */
-SNRT_VEC_INLINE void snrt_vv_axpy_stream(precision_t precision, size_t words,
+SNRT_VEC_INLINE void snrt_vv_axpy_loop(precision_t precision, size_t words,
                                          double scalar) {
     if (precision == FP64) {
-        SNRT_AXPY_STREAM_FP64_ASM();
+        SNRT_AXPY_LOOP_FP64_ASM();
         return;
     }
     const size_t groups = words / SNRT_AXPY_UNROLL;
     const size_t rem = words % SNRT_AXPY_UNROLL;
-    if (groups > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_STREAM_GROUPS_ASM);
-    if (rem > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_STREAM_REST_ASM);
+    if (groups > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_LOOP_GROUPS_ASM);
+    if (rem > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_LOOP_REST_ASM);
 }
 
 /**
@@ -1091,9 +1082,9 @@ SNRT_VEC_INLINE void snrt_vv_axpy_word(precision_t precision, const void* in0,
     SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_WORD_ASM);
 }
 
-#undef SNRT_AXPY_STREAM_FP64_ASM
-#undef SNRT_AXPY_STREAM_GROUPS_ASM
-#undef SNRT_AXPY_STREAM_REST_ASM
+#undef SNRT_AXPY_LOOP_FP64_ASM
+#undef SNRT_AXPY_LOOP_GROUPS_ASM
+#undef SNRT_AXPY_LOOP_REST_ASM
 #undef SNRT_AXPY_WORD_ASM
 #undef SNRT_AXPY_WORD_FP64_ASM
 #undef SNRT_AXPY_BY_PACKED_PRECISION
@@ -1106,7 +1097,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
                                        const void* y, void* z, size_t n,
                                        precision_t precision, size_t core,
                                        size_t cores_log2, bool padded) {
-    if (!snrt_vec_precision_valid(precision)) return false;
+    if (!snrt_vec_is_valid_precision(precision)) return false;
     if (core >= ((size_t)1 << cores_log2)) return true;
 
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
@@ -1132,11 +1123,11 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
         const size_t offset = core * sizeof(uint64_t);
         const size_t stride = sizeof(uint64_t) << cores_log2;
 #ifdef SNRT_SUPPORTS_FREP
-        snrt_vec_stream_begin_2in_strided((const uint8_t*)x + offset,
-                                          (const uint8_t*)y + offset,
-                                          (uint8_t*)z + offset, count, stride);
-        snrt_vv_axpy_stream(precision, count, scalar);
-        snrt_vec_stream_end();
+        snrt_vec_stream_init_2in_1out((const uint8_t*)x + offset,
+                                      (const uint8_t*)y + offset,
+                                      (uint8_t*)z + offset, count, stride);
+        snrt_vv_axpy_loop(precision, count, scalar);
+        snrt_vec_stream_deinit();
 #else
         for (size_t i = 0; i < count; ++i)
             snrt_vv_axpy_word(precision,
@@ -1260,10 +1251,10 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_l1(const void* alpha, const void* x,
 SNRT_VEC_INLINE bool snrt_vv_axpy_auto_l1(const void* alpha, const void* x,
                                           const void* y, void* z, size_t n,
                                           precision_t precision) {
-    return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, snrt_vec_core_idx(),
-                             SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n,
-                                                     precision, false),
-                             false);
+    return snrt_vv_axpy_impl(
+        alpha, x, y, z, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n, precision, false),
+        false);
 }
 
 /**
@@ -1274,9 +1265,8 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_auto_l1(const void* alpha,
                                                  const void* x, const void* y,
                                                  void* z, size_t n,
                                                  precision_t precision) {
-    return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, snrt_vec_core_idx(),
-                             SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n,
-                                                     precision, true),
-                             true);
+    return snrt_vv_axpy_impl(
+        alpha, x, y, z, n, precision, snrt_vec_core_idx(),
+        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n, precision, true), true);
 }
 

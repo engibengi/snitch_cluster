@@ -81,7 +81,7 @@ typedef enum {
  */
 SNRT_VEC_INLINE bool snrt_vec_dot_supported(precision_t precision,
                                             snrt_acc_t acc) {
-    if (!snrt_vec_precision_valid(precision)) return false;
+    if (!snrt_vec_is_valid_precision(precision)) return false;
     if (acc == SNRT_ACC_WIDE) return precision == FP16 || precision == FP8;
     return acc == SNRT_ACC_SAME;
 }
@@ -97,7 +97,7 @@ SNRT_VEC_INLINE precision_t snrt_vec_dot_result_precision(precision_t precision,
 
 // Four independent accumulators, a0 ... a3, one per hardware-loop instruction.
 // Expects `groups`, a0 ... a3 in the caller.
-#define SNRT_DOT_GROUPS_ASM(instruction)                                    \
+#define SNRT_DOT_LOOP_GROUPS_ASM(instruction)                               \
     asm volatile(                                                           \
         "frep.o %[n_frep], 4, 0, 0 \n"                                      \
         instruction " %[a0], ft0, ft1 \n"                                   \
@@ -110,7 +110,7 @@ SNRT_VEC_INLINE precision_t snrt_vec_dot_result_precision(precision_t precision,
 
 // The words that do not fill a group of four, one per iteration, into a0.
 // Expects `rem`, a0 in the caller.
-#define SNRT_DOT_REST_ASM(instruction)                                      \
+#define SNRT_DOT_LOOP_REST_ASM(instruction)                                 \
     asm volatile(                                                           \
         "frep.o %[n_frep], 1, 0, 0 \n"                                      \
         instruction " %[a0], ft0, ft1 \n"                                   \
@@ -130,7 +130,7 @@ SNRT_VEC_INLINE precision_t snrt_vec_dot_result_precision(precision_t precision,
         : "memory")
 
 // FP64: the fused multiply-add accumulates into its fourth operand.
-#define SNRT_DOT_GROUPS_FP64_ASM()                                          \
+#define SNRT_DOT_LOOP_GROUPS_FP64_ASM()                                     \
     asm volatile(                                                           \
         "frep.o %[n_frep], 4, 0, 0 \n"                                      \
         "fmadd.d %[a0], ft0, ft1, %[a0] \n"                                 \
@@ -141,7 +141,7 @@ SNRT_VEC_INLINE precision_t snrt_vec_dot_result_precision(precision_t precision,
         : [ n_frep ] "r"(groups - 1)                                        \
         : "ft0", "ft1", "ft2", "memory")
 
-#define SNRT_DOT_REST_FP64_ASM()                                            \
+#define SNRT_DOT_LOOP_REST_FP64_ASM()                                       \
     asm volatile(                                                           \
         "frep.o %[n_frep], 1, 0, 0 \n"                                      \
         "fmadd.d %[a0], ft0, ft1, %[a0] \n"                                 \
@@ -268,30 +268,35 @@ SNRT_VEC_INLINE double snrt_dot_lanes(precision_t precision, snrt_acc_t acc,
  * @brief Hardware loops of the dot product over two streams, into the four
  *        accumulators.
  */
-SNRT_VEC_INLINE void snrt_dot_stream(precision_t precision, snrt_acc_t acc,
+SNRT_VEC_INLINE void snrt_dot_loop(precision_t precision, snrt_acc_t acc,
                                    size_t words, double* a0_p, double* a1_p,
                                    double* a2_p, double* a3_p) {
     double a0 = *a0_p, a1 = *a1_p, a2 = *a2_p, a3 = *a3_p;
     const size_t groups = words / 4;
     const size_t rem = words % 4;
     if (precision == FP64) {
-        if (groups > 0) SNRT_DOT_GROUPS_FP64_ASM();
-        if (rem > 0) SNRT_DOT_REST_FP64_ASM();
+        if (groups > 0) SNRT_DOT_LOOP_GROUPS_FP64_ASM();
+        if (rem > 0) SNRT_DOT_LOOP_REST_FP64_ASM();
     } else if (acc == SNRT_ACC_WIDE && precision == FP16) {
-        if (groups > 0) SNRT_DOT_GROUPS_ASM("vfdotpex.s.h");
-        if (rem > 0) SNRT_DOT_REST_ASM("vfdotpex.s.h");
+        if (groups > 0)
+            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.s.h");
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.s.h");
     } else if (acc == SNRT_ACC_WIDE && precision == FP8) {
-        if (groups > 0) SNRT_DOT_GROUPS_ASM("vfdotpex.h.b");
-        if (rem > 0) SNRT_DOT_REST_ASM("vfdotpex.h.b");
+        if (groups > 0)
+            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.h.b");
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.h.b");
     } else if (precision == FP32) {
-        if (groups > 0) SNRT_DOT_GROUPS_ASM("vfmac.s");
-        if (rem > 0) SNRT_DOT_REST_ASM("vfmac.s");
+        if (groups > 0)
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.s");
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.s");
     } else if (precision == FP16) {
-        if (groups > 0) SNRT_DOT_GROUPS_ASM("vfmac.h");
-        if (rem > 0) SNRT_DOT_REST_ASM("vfmac.h");
+        if (groups > 0)
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.h");
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.h");
     } else {
-        if (groups > 0) SNRT_DOT_GROUPS_ASM("vfmac.b");
-        if (rem > 0) SNRT_DOT_REST_ASM("vfmac.b");
+        if (groups > 0)
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.b");
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.b");
     }
     *a0_p = a0;
     *a1_p = a1;
@@ -320,11 +325,11 @@ SNRT_VEC_INLINE void snrt_dot_word(precision_t precision, snrt_acc_t acc,
     *a0_p = a0;
 }
 
-#undef SNRT_DOT_GROUPS_ASM
-#undef SNRT_DOT_REST_ASM
+#undef SNRT_DOT_LOOP_GROUPS_ASM
+#undef SNRT_DOT_LOOP_REST_ASM
 #undef SNRT_DOT_WORD_ASM
-#undef SNRT_DOT_GROUPS_FP64_ASM
-#undef SNRT_DOT_REST_FP64_ASM
+#undef SNRT_DOT_LOOP_GROUPS_FP64_ASM
+#undef SNRT_DOT_LOOP_REST_FP64_ASM
 
 //==============================================================================
 // Public functions
@@ -355,9 +360,9 @@ SNRT_VEC_INLINE bool snrt_dot_core_impl(const void* a, const void* b,
 
     // Whole words, streamed.
     if (words > 0) {
-        snrt_vec_stream_begin_2read(a, b, words);
-        snrt_dot_stream(precision, acc, words, &a0, &a1, &a2, &a3);
-        snrt_vec_stream_end();
+        snrt_vec_stream_init_2in(a, b, words, sizeof(uint64_t));
+        snrt_dot_loop(precision, acc, words, &a0, &a1, &a2, &a3);
+        snrt_vec_stream_deinit();
     }
 
     // Remaining elements, through zero-padded words (their products are zero).
@@ -479,9 +484,9 @@ SNRT_VEC_INLINE bool snrt_dot_strided_impl(
     double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
 
     if (words > 0) {
-        snrt_vec_stream_begin_2read_strided(a, b, words, stride_bytes);
-        snrt_dot_stream(precision, acc, words, &a0, &a1, &a2, &a3);
-        snrt_vec_stream_end();
+        snrt_vec_stream_init_2in(a, b, words, stride_bytes);
+        snrt_dot_loop(precision, acc, words, &a0, &a1, &a2, &a3);
+        snrt_vec_stream_deinit();
     }
 
     if (tail_bytes > 0) {

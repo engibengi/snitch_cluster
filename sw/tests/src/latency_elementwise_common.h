@@ -178,7 +178,7 @@ SNRT_VEC_INLINE void hand_core(const uint8_t* a, const uint8_t* b, uint8_t* c,
             }
         }
     }
-    snrt_vec_stream_end();
+    snrt_vec_stream_deinit();
 }
 
 // One core, whole words, contiguous (the same call shape as the library's
@@ -199,7 +199,8 @@ __attribute__((noinline)) static void hand8c(const uint8_t* a, const uint8_t* b,
     if (!snrt_vec_is_compute_core()) return;
     const double scalar = OP == OP_VV ? 0.0 : snrt_vs_load(s, P);
     size_t first, count;
-    snrt_vec_split_log2(words, snrt_vec_core_idx(), 3, &first, &count);
+    snrt_vec_split_contiguous_log2(words, snrt_vec_core_idx(), 3, &first,
+                                   &count);
     const size_t off = first * sizeof(uint64_t);
     hand_core<P, OP>(a + off, b + off, c + off, scalar, count,
                      sizeof(uint64_t));

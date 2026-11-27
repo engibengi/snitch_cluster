@@ -115,7 +115,7 @@ static unsigned run_subset(const Case* k, unsigned mask, unsigned n,
     const size_t lanes = snrt_vec_lanes(k->prec);
 
     size_t first, count;
-    snrt_vec_split(n / lanes, rank, active, &first, &count);
+    snrt_vec_split_contiguous(n / lanes, rank, active, &first, &count);
     size_t elems = count * lanes;
     if (rank == active - 1) elems += n % lanes;
 

@@ -42,12 +42,14 @@ __attribute__((noinline)) static void call(const uint8_t* a, const uint8_t* b,
         // Contiguous split: the first words % 8 cores take one word more.
         if (!snrt_vec_is_compute_core()) return;
         size_t first, count;
-        snrt_vec_split_log2(words, snrt_vec_core_idx(), 3, &first, &count);
+        snrt_vec_split_contiguous_log2(words, snrt_vec_core_idx(), 3, &first,
+                                       &count);
         if (count > 0) {
             const size_t off = first * sizeof(uint64_t);
-            snrt_vec_stream_begin_2in(a + off, b + off, c + off, count);
-            snrt_vv_stream(SNRT_VV_ADD, P, count);
-            snrt_vec_stream_end();
+            snrt_vec_stream_init_2in_1out(a + off, b + off, c + off, count,
+                                          sizeof(uint64_t));
+            snrt_vv_loop(SNRT_VV_ADD, P, count);
+            snrt_vec_stream_deinit();
         }
         snrt_fpu_fence();
     }

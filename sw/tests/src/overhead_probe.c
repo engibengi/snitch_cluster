@@ -259,8 +259,8 @@ __attribute__((noinline)) static unsigned w_lanes(unsigned p) {
 __attribute__((noinline)) static unsigned w_split(unsigned words,
                                                   unsigned core) {
     size_t first, count;
-    snrt_vec_split(words, core, snrt_cluster_compute_core_num(), &first,
-                   &count);
+    snrt_vec_split_contiguous(words, core, snrt_cluster_compute_core_num(),
+                              &first, &count);
     return (unsigned)(first + count);
 }
 __attribute__((noinline)) static unsigned w_ids(unsigned x) {
@@ -415,7 +415,8 @@ int main() {
             USE(w_split(w_, c_));
         });
         t_split = x - call_cost;
-        show("snrt_vec_split (75 words, core 3, 8 cores)", x, call_cost);
+        show("snrt_vec_split_contiguous (75 words, core 3, 8 cores)", x,
+             call_cost);
         BENCH(x, {
             unsigned c_ = core_rt;
             OPAQUE(c_);
@@ -592,7 +593,7 @@ int main() {
                    measured / 100, measured % 100, (unsigned)lo, (unsigned)hi);
             printf("   core ids and counts                     %6d.%02d\n",
                    t_ids / 100, t_ids % 100);
-            printf("   snrt_vec_split                          %6d.%02d\n",
+            printf("   snrt_vec_split_contiguous               %6d.%02d\n",
                    t_split / 100, t_split % 100);
             printf("   single-core function, zero words        %6d.%02d\n",
                    lib0 / 100, lib0 % 100);
