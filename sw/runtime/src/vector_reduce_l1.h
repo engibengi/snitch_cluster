@@ -534,10 +534,10 @@ SNRT_VEC_INLINE bool snrt_dot_multi_impl(const void* a, const void* b,
         const size_t tail_elems = n & (lanes - 1);
         // The words core, core + cores, ... that are below `words`.
         const size_t count =
-            words > core ? (words - core + cores - 1) >> cores_log2 : 0;
+            snrt_vec_split_interleaved(words, core, cores_log2);
         // The partial word has the index `words`: its owner is the core whose
         // turn it is.
-        const size_t owner = words & (cores - 1);
+        const size_t owner = snrt_vec_tail_owner(words, cores_log2);
         const size_t tail_bytes =
             core == owner ? tail_elems * (size_t)precision : 0;
         const size_t tail_offset = words * sizeof(uint64_t);
@@ -586,7 +586,7 @@ SNRT_VEC_INLINE bool snrt_dot_padded_multi_impl(
 
     if (core < cores) {
         const size_t count =
-            words > core ? (words - core + cores - 1) >> cores_log2 : 0;
+            snrt_vec_split_interleaved(words, core, cores_log2);
         ((volatile uint32_t*)&slots[core])[0] = 0;
         ((volatile uint32_t*)&slots[core])[1] = 0;
         snrt_dot_strided_impl((const uint8_t*)a + core * sizeof(uint64_t),

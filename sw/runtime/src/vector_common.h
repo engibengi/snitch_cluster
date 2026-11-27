@@ -193,16 +193,49 @@ SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
     return words >= snrt_vec_min_words_multicore(cls, precision, padded);
 }
 
-/// Base-2 logarithm of the number of cores chosen by snrt_vec_use_multicore():
-/// SNRT_VEC_COMPUTE_CORES_LOG2 (eight cores) or 0 (one core).
-#define SNRT_VEC_MULTICORE_LOG2(CLS, N, PRECISION, PADDED) \
-    (snrt_vec_use_multicore(CLS, N, PRECISION, PADDED)     \
-         ? (size_t)SNRT_VEC_COMPUTE_CORES_LOG2             \
-         : (size_t)0)
+/**
+ * @brief Base-2 logarithm of the number of cores chosen by
+ *        snrt_vec_use_multicore(): SNRT_VEC_COMPUTE_CORES_LOG2 (eight cores)
+ *        or 0 (one core).
+ */
+SNRT_VEC_INLINE size_t snrt_vec_auto_cores_log2(snrt_vec_cost_class_t cls,
+                                                size_t n, precision_t precision,
+                                                bool padded) {
+    return snrt_vec_use_multicore(cls, n, precision, padded)
+               ? (size_t)SNRT_VEC_COMPUTE_CORES_LOG2
+               : (size_t)0;
+}
 
 //==============================================================================
 // Split of the words among the cores
 //==============================================================================
+
+/**
+ * @brief Number of words of a core in the interleaved split, the split of every
+ *        multicore function: with 2^cores_log2 cores, core c takes the words c,
+ *        c + cores, c + 2 cores, ... below @p words (stride cores * 8 bytes).
+ * @details The cores then read and write different banks of the memory at the
+ *          same time (no bank conflicts between them), and the split costs
+ *          shifts and a mask, no division.
+ * @param words Number of whole words of the vector.
+ * @param core Index of the calling core, in [0, 2^cores_log2).
+ * @param cores_log2 Base-2 logarithm of the number of cores.
+ */
+SNRT_VEC_INLINE size_t snrt_vec_split_interleaved(size_t words, size_t core,
+                                                  size_t cores_log2) {
+    return words > core ? ((words - core - 1) >> cores_log2) + 1 : 0;
+}
+
+/**
+ * @brief The core that takes the partial last word in the interleaved split:
+ *        the one whose turn comes next after the whole words (the partial word
+ *        has the index @p words).
+ * @param words Number of whole words of the vector.
+ * @param cores_log2 Base-2 logarithm of the number of cores.
+ */
+SNRT_VEC_INLINE size_t snrt_vec_tail_owner(size_t words, size_t cores_log2) {
+    return words & (((size_t)1 << cores_log2) - 1);
+}
 
 /**
  * @brief Split @p words 64-bit words among @p cores cores, in order (the
@@ -210,7 +243,7 @@ SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
  * @details Core i gets a contiguous range. The first (words % cores) cores get
  *          one word more than the others, so all words are covered and the
  *          ranges differ in size by at most one word.
- * @note The library does not use it (it uses the interleaved split).
+ * @note The library does not use it (it uses snrt_vec_split_interleaved()).
  *       Only the tests, the latency measurements and the experiments use it,
  *       as the reference split of the hand-written baselines and of the
  *       earlier versions; to be removed with them once the library is stable.
@@ -411,8 +444,8 @@ SNRT_VEC_INLINE void snrt_vec_tail_store(void* dst, const uint64_t* word,
  *          Without FREP the words are stored by fsd, which nothing waits for:
  *          a real fence.
  */
-#ifdef SNRT_SUPPORTS_FREP
-#define SNRT_VEC_FINAL_FENCE() ((void)0)
-#else
-#define SNRT_VEC_FINAL_FENCE() snrt_fpu_fence()
+SNRT_VEC_INLINE void snrt_vec_final_fence() {
+#ifndef SNRT_SUPPORTS_FREP
+    snrt_fpu_fence();
 #endif
+}

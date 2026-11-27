@@ -241,7 +241,8 @@ SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
  *          and so on (stride cores * 8 bytes). The cores then read and write
  *          different banks of the memory at the same time, and the split costs
  *          shifts and a mask, no division. The elements after the last whole
- *          word (the partial word), if any, go to the core whose turn it is.
+ *          word (the partial word), if any, go to the core whose turn it is
+ *          (snrt_vec_tail_owner()).
  *
  *          The partial word is computed whole: its input words are read
  *          straight from the vectors (no temporary copy), because the vectors
@@ -280,13 +281,12 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
 
     // Words core, core + cores, ... below `words`.
-    const size_t mask = ((size_t)1 << cores_log2) - 1;
-    const size_t count = words > core ? ((words - core - 1) >> cores_log2) + 1
-                                      : 0;
+    const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
     // The partial word is the next one in the turns. It is computed first
     // (see the description above): its result is read back only after the
     // whole words.
-    const bool tail_here = tail > 0 && (words & mask) == core;
+    const bool tail_here =
+        tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
     const size_t tail_offset = words * sizeof(uint64_t);
     uint64_t out;
     if (tail_here)
@@ -303,7 +303,7 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
     if (tail_here)
         snrt_vec_tail_store((uint8_t*)c + tail_offset, &out,
                             tail * (size_t)precision);
-    SNRT_VEC_FINAL_FENCE();
+    snrt_vec_final_fence();
     return true;
 }
 
@@ -425,7 +425,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
         false);
 }
 
@@ -439,7 +439,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_ADD, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
         true);
 }
 
@@ -523,7 +523,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
         false);
 }
 
@@ -537,7 +537,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_SUB, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
         true);
 }
 
@@ -621,7 +621,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
         false);
 }
 
@@ -635,7 +635,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MUL, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
         true);
 }
 
@@ -726,7 +726,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_DIV, n, precision, false),
         false);
 }
 
@@ -740,7 +740,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_DIV, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_DIV, n, precision, true), true);
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_DIV, n, precision, true), true);
 }
 
 //------------------------------------------------------------------------------
@@ -826,7 +826,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
         false);
 }
 
@@ -840,7 +840,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MIN, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
         true);
 }
 
@@ -927,7 +927,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
         false);
 }
 
@@ -941,7 +941,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
                                                 precision_t precision) {
     return snrt_vv_impl(
         SNRT_VV_MAX, a, b, c, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_SIMPLE, n, precision, true),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
         true);
 }
 
@@ -1103,11 +1103,10 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
     const size_t words = padded ? n : n >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
-    const size_t mask = ((size_t)1 << cores_log2) - 1;
-    const size_t count = words > core ? ((words - core - 1) >> cores_log2) + 1
-                                      : 0;
+    const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
 
-    const bool tail_here = tail > 0 && (words & mask) == core;
+    const bool tail_here =
+        tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
     if (count == 0 && !tail_here) return true;
 
     const double scalar = snrt_vs_load(alpha, precision);
@@ -1140,7 +1139,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
     if (tail_here)
         snrt_vec_tail_store((uint8_t*)z + tail_offset, &out,
                             tail * (size_t)precision);
-    SNRT_VEC_FINAL_FENCE();
+    snrt_vec_final_fence();
     return true;
 }
 
@@ -1253,7 +1252,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_auto_l1(const void* alpha, const void* x,
                                           precision_t precision) {
     return snrt_vv_axpy_impl(
         alpha, x, y, z, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n, precision, false),
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_AXPY, n, precision, false),
         false);
 }
 
@@ -1267,6 +1266,6 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_auto_l1(const void* alpha,
                                                  precision_t precision) {
     return snrt_vv_axpy_impl(
         alpha, x, y, z, n, precision, snrt_vec_core_idx(),
-        SNRT_VEC_MULTICORE_LOG2(SNRT_VEC_COST_AXPY, n, precision, true), true);
+        snrt_vec_auto_cores_log2(SNRT_VEC_COST_AXPY, n, precision, true), true);
 }
 
