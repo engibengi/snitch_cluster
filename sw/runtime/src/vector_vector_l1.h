@@ -1,58 +1,32 @@
 /**
  * @file
- * @brief Vector-vector operations on data that is already in L1 (TCDM).
- * @details Combine two vectors element by element: c[i] = a[i] <op> b[i]. The
- *          functions here take pointers into the cluster's L1 memory and do no
- *          DMA transfer. They are the compute building blocks: the default
- *          vector-vector functions (without the _l1 suffix, in
- *          vector_vector.h) take pointers anywhere, and run these on tiles
- *          they bring into L1.
+ * @brief Element-wise vector-vector operations on data in L1: c = a <op> b for
+ *        add, sub, mul, div, min and max, and z = alpha * x + y (axpy).
+ * @details Each operation comes in six functions:
+ *          - snrt_vv_<op>_core_l1: on the calling core;
+ *          - snrt_vv_<op>_l1: on the eight compute cores;
+ *          - snrt_vv_<op>_auto_l1: on core 0 alone or on the eight cores,
+ *            chosen by the length (snrt_vec_min_words_multicore());
+ *          - snrt_vv_<op>_padded_core_l1, _padded_l1 and _padded_auto_l1: the
+ *            same, with n in words, for buffers the caller has padded to whole
+ *            words; the lanes after the last element are computed and stored.
  *
- *          Each operation comes in six versions:
- *          - snrt_vv_<op>_core_l1: runs on the calling core only;
- *          - snrt_vv_<op>_l1: every compute core of the cluster calls it, and
- *            the work is split among them (in turns: core c takes words c,
- *            c + 8, ...);
- *          - snrt_vv_<op>_padded_core_l1 and snrt_vv_<op>_padded_l1: the same
- *            for vectors the caller has padded to whole words (the length is
- *            given in words, no tail code runs).
- *          - snrt_vv_<op>_auto_l1 and snrt_vv_<op>_padded_auto_l1: like the
- *            eight-core functions, but a short vector (fewer words than a
- *            threshold, see snrt_vec_min_words_multicore()) is done by core 0
- *            alone: they follow the faster of the one-core and eight-core
- *            versions.
+ *          Common rules:
+ *          - the pointers are in L1 and eight-byte aligned; the output pointer
+ *            may equal an input pointer, otherwise the buffers do not overlap;
+ *          - SSR is disabled on entry; the current rounding mode is used, and
+ *            for FP16 and FP8 the format-mode settings must match the data;
+ *          - on return, the calling core's stores are complete;
+ *          - every core of the cluster calls the eight-core and auto functions
+ *            with the same arguments; the DMA core returns at once; there is
+ *            no barrier inside;
+ *          - give the precision as a compile-time constant: a run-time one
+ *            works, but inlines the code of every precision;
+ *          - the partial last word is computed whole: the lanes after the n-th
+ *            element are not stored, but can set the FP exception flags.
  *
- *          Precision: give it as a compile-time constant (FP64, FP32, FP16
- *          or FP8 written at the call, or the parameter of an always-inlined
- *          caller that receives one). The functions are always inlined, so
- *          the code folds to the instructions of that precision. A precision
- *          known only at run time (read from memory) works, but then the
- *          code of every precision is inlined at the call: larger and slower.
- *          A caller with a run-time precision switches on it once, at the top
- *          of its kernel, and calls a version of the kernel with a constant
- *          precision.
- *
- *          The code has the same two parts as vector_scalar_l1.h: an
- *          implementation shared by all the operations, which differ only in
- *          the instruction they use, and the public functions, one pair per
- *          operation, each a one-line call into the shared code.
- *
- *          Operations available: add, sub, mul, div (not for FP8), min, max,
- *          and axpy (z = alpha * x + y), at the end of the file.
- *
- *          Memory layout (bank conflicts). The L1 memory has 32 banks of one
- *          64-bit word. The eight-core functions (_l1 and _padded_l1) run the
- *          streams of the cores in lockstep, and streams that hit the same
- *          bank in the same cycle make one core wait. The cost depends only on
- *          the distances between the buffers in words, modulo 32. Measured
- *          (a, b: the inputs, c: the output): with b - a = 16 (mod 32) there
- *          is no extra cost for any c, in place (c == a or c == b) included;
- *          other distances cost a lot for some c. So: put b 16 words
- *          (mod 32) after a, and c anywhere. FP32, FP16 and FP8 axpy (two
- *          instructions per word, the FPU is the limit) and the vector-scalar
- *          functions (two streams) showed no dependence on the layout. The
- *          one-core functions were not measured. See
- *          paper_notes/BANK_CONFLICTS.md, section 8.
+ *          Layout, eight cores: to avoid bank conflicts, put b 16 words
+ *          (modulo 32) after a; c can be anywhere.
  */
 
 #pragma once
@@ -101,9 +75,8 @@ typedef enum {
     } while (0)
 
 /**
- * @brief Check that an operation exists for a precision.
- * @details Every operation exists for every precision, except division in FP8
- *          (the FP backend has no FP8 divider).
+ * @brief Whether @p op exists for @p precision: all but FP8 division (the FP
+ *        backend has no FP8 divider).
  */
 SNRT_VEC_INLINE bool snrt_vv_supported(snrt_vv_op_t op, precision_t precision) {
     if (!snrt_vec_is_valid_precision(precision)) return false;
@@ -112,11 +85,9 @@ SNRT_VEC_INLINE bool snrt_vv_supported(snrt_vv_op_t op, precision_t precision) {
 }
 
 /**
- * @brief Run the hardware loop of an operation over the streams.
- * @details This and snrt_vv_word() hold the instruction of every operation and
- *          precision, in one table each. FP64 has one lane and uses the scalar
- *          instruction; the other precisions use the packed one.
- * @pre The streams are set up (snrt_vec_stream_init_2in_1out()) and words > 0.
+ * @brief The FREP loop of @p op over the streams: the scalar instruction for
+ *        FP64, the packed one for the other precisions.
+ * @pre The streams are set up (snrt_vec_stream_init_2in_1out()); words > 0.
  */
 SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
                                   size_t words) {
@@ -161,12 +132,8 @@ SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
 }
 
 /**
- * @brief Apply an operation to one 64-bit word of each vector, without
- *        streaming.
- * @param in0 Pointer to the first input word (eight-byte aligned).
- * @param in1 Pointer to the second input word (eight-byte aligned).
- * @param out Pointer to the output word (eight-byte aligned, may equal in0 or
- *            in1).
+ * @brief out = in0 <op> in1 for one word, without streams. @p out may equal
+ *        @p in0 or @p in1.
  */
 SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
                                   const void* in0, const void* in1, void* out) {
@@ -216,8 +183,8 @@ SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
 }
 
 /**
- * @brief Apply an operation to the words of a vector slice: whole 64-bit words,
- *        @p stride_bytes apart, streamed by an SSR/FREP loop.
+ * @brief @p op on @p words words, @p stride_bytes apart: streamed with FREP,
+ *        word by word without.
  */
 SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
                                    const void* a, const void* b, void* c,
@@ -235,39 +202,21 @@ SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
 }
 
 /**
- * @brief Implementation of every vector-vector function of this file.
- * @details The words of the vector are dealt out to 2^cores_log2 cores in
- *          turns: core `core` takes words core, core + cores, core + 2 cores,
- *          and so on (stride cores * 8 bytes). The cores then read and write
- *          different banks of the memory at the same time, and the split costs
- *          shifts and a mask, no division. The elements after the last whole
- *          word (the partial word), if any, go to the core whose turn it is
- *          (snrt_vec_tail_owner()).
+ * @brief Implementation of every function of this file but axpy, for core
+ *        @p core of 2^@p cores_log2 (one core alone: 0, 0).
+ * @details Core c takes the words c, c + cores, c + 2*cores, ...
+ *          (snrt_vec_split_interleaved()); the partial word goes to
+ *          snrt_vec_tail_owner(). With @p padded, n is in words and there is
+ *          no partial word. A core outside the range (the DMA core) does
+ *          nothing.
  *
- *          The partial word is computed whole: its input words are read
- *          straight from the vectors (no temporary copy), because the vectors
- *          are eight-byte aligned and in L1, so the whole word exists and
- *          reading it has no effect. The lanes after the n-th element are
- *          computed from whatever follows the vector and thrown away: only the
- *          bytes of the n elements are written (snrt_vec_tail_store()). It is
- *          also computed BEFORE the whole words: its loads, operation and store
- *          to a temporary word go into the FPU queue, and the integer loads
- *          that read the result back come after the stream, so its FPU latency
- *          overlaps the stream set-up. Its instructions must not use ft0 to ft2
- *          (the streams are switched on while the FPU may still be executing
- *          them), hence the clobbers in the word macros. snrt_vs_impl() and
- *          snrt_vv_axpy_impl() do the same. Measurements:
- *          paper_notes/ELEMENTWISE_LATENCY.md, section 11.
- *
- *          With padded set, n is a number of WORDS, the last of which may be
- *          partial: the caller has made room for the whole word, so there is
- *          no tail code and the partial word is processed like the others (the
- *          elements after the n-th element of the vector are read and written).
- *
- *          One core on its own: core = 0, cores_log2 = 0. A core with an index
- *          of 2^cores_log2 or more (the DMA core) does nothing.
- * @pre For constants in core, cores_log2 and padded, the code folds to the
- *      specialised one. The calling core supports the instruction.
+ *          The partial word is computed before the stream, from the vectors
+ *          into a temporary, so its FPU latency overlaps the stream set-up;
+ *          its n elements are stored after the stream (snrt_vec_tail_store()).
+ *          Reading the whole word is safe: the vectors are aligned and in L1.
+ *          Its instructions must not use ft0 to ft2, which become streams
+ *          while they may still execute: hence the clobbers of the word macros.
+ * @note With constant core, cores_log2 and padded, the code folds.
  */
 SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
                                   void* c, size_t n, precision_t precision,
@@ -282,9 +231,7 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
 
     // Words core, core + cores, ... below `words`.
     const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
-    // The partial word is the next one in the turns. It is computed first
-    // (see the description above): its result is read back only after the
-    // whole words.
+    // The partial word first (see above); it is stored after the stream.
     const bool tail_here =
         tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
     const size_t tail_offset = words * sizeof(uint64_t);
@@ -319,28 +266,14 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Add two vectors in L1 element by element, on the calling core only.
- * @details c[i] = a[i] + b[i] for i in [0, n). Whole 64-bit words are processed
- *          by an SSR/FREP loop (FP64 uses scalar fadd.d; FP32, FP16 and FP8 use
- *          the packed vfadd). The last, partial word, if any, is computed
- *          whole: the input words are read whole (they are aligned and in L1),
- *          and only the bytes of the n elements are written.
- * @param a Pointer to the first element of the first input vector.
- * @param b Pointer to the first element of the second input vector.
- * @param c Pointer to the first element of the output vector.
- *          Pointer can be equal to either input pointer (c==a || c==b);
- *          otherwise the regions must not overlap.
- * @param n Number of elements (not bytes).
- * @param precision Element precision: FP64, FP32, FP16 or FP8.
- * @return True if the precision is recognized; false otherwise, without
- *         accessing the buffers.
- * @pre a, b and c point into L1 (TCDM), are eight-byte aligned and cover n
- *      elements. Addresses must be reachable by native CPU loads and stores.
- * @pre SSR is disabled, and the calling core supports the selected instruction.
- * @note The current FP rounding mode is used. For FP16 and FP8, the source and
- *       destination format-mode settings must match the intended data formats.
- * @note The FP pipeline is drained before returning, so this core's stores are
- *       complete. The caller synchronizes with other cores and DMA transfers.
+ * @brief c[i] = a[i] + b[i] for i in [0, n), on the calling core.
+ * @param a First input vector.
+ * @param b Second input vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -348,29 +281,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Add two vectors in L1 element by element, across the compute cores of
- *        the cluster.
- * @details Same operation as snrt_vv_add_core_l1(). The 64-bit words are dealt
- *          out to the eight compute cores in turns (core c takes words c,
- *          c + 8, c + 16, ...), which avoids most bank conflicts; the
- *          partial last word, if any, goes to the core whose turn it is.
- *          Cores that are given no work return immediately. No core touches
- *          another core's elements.
- * @param a Pointer to the first element of the first input vector.
- * @param b Pointer to the first element of the second input vector.
- * @param c Pointer to the first element of the output vector. May equal a or
- *          b, as above.
- * @param n Number of elements (not bytes).
- * @param precision Element precision: FP64, FP32, FP16 or FP8.
- * @return True if the precision is recognized; false otherwise, without
- *         accessing the buffers.
- * @pre Every core of the cluster calls this with the same arguments. The DMA
- *      core returns immediately, as it does not run the packed-FP instructions.
- * @pre Same pointer and mode preconditions as snrt_vv_add_core_l1().
- * @note There is no barrier inside. Before reading the result from another core
- *       or by DMA, synchronize with snrt_cluster_hw_barrier().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_add_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -379,13 +290,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_add_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_add_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_add_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -394,12 +299,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_add_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_add_padded_core_l1().
- * @pre As snrt_vv_add_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_add_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -409,16 +309,8 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_add_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_add_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_add_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_add_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -429,9 +321,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_add_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_add_padded_l1().
+ * @brief Like snrt_vv_add_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -447,12 +337,14 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_auto_l1(const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Subtract two vectors in L1 element by element, on the calling core
- *        only.
- * @details c[i] = a[i] - b[i] for i in [0, n). FP64 uses fsub.d; the others
- *          use vfsub.
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_core_l1().
+ * @brief c[i] = a[i] - b[i] for i in [0, n), on the calling core.
+ * @param a First input vector.
+ * @param b Second input vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -460,14 +352,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Subtract two vectors in L1 element by element, across the compute
- *        cores of the cluster.
- * @details Same operation as snrt_vv_sub_core_l1(), with the work split
- *          as in snrt_vv_add_l1().
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_sub_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -476,13 +361,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_sub_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_sub_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_sub_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -491,12 +370,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_sub_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_sub_padded_core_l1().
- * @pre As snrt_vv_sub_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_sub_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -506,16 +380,8 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_sub_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_sub_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_sub_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_sub_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -526,9 +392,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_sub_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_sub_padded_l1().
+ * @brief Like snrt_vv_sub_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -544,12 +408,14 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_auto_l1(const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Multiply two vectors in L1 element by element, on the calling core
- *        only.
- * @details c[i] = a[i] * b[i] for i in [0, n). FP64 uses fmul.d; the others
- *          use vfmul.
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_core_l1().
+ * @brief c[i] = a[i] * b[i] for i in [0, n), on the calling core.
+ * @param a First input vector.
+ * @param b Second input vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -557,14 +423,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Multiply two vectors in L1 element by element, across the compute
- *        cores of the cluster.
- * @details Same operation as snrt_vv_mul_core_l1(), with the work split
- *          as in snrt_vv_add_l1().
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_mul_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -573,13 +432,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_mul_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_mul_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_mul_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -588,12 +441,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_mul_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_mul_padded_core_l1().
- * @pre As snrt_vv_mul_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_mul_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -603,16 +451,8 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_mul_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_mul_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_mul_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_mul_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -623,9 +463,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_mul_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_mul_padded_l1().
+ * @brief Like snrt_vv_mul_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -641,18 +479,14 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_auto_l1(const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Divide two vectors in L1 element by element, on the calling core
- *        only.
- * @details c[i] = a[i] / b[i] for i in [0, n). The first vector is the
- *          dividend. FP64 uses fdiv.d; FP32 and FP16 use vfdiv.
- * @return True if the operation exists for the precision; false otherwise,
- *         without accessing the buffers. FP8 is not supported: the FP backend
- *         has no FP8 divider (vfdiv.b is not usable).
- * @note The last, partial word is computed whole, so the lanes after the
- *       n-th element divide whatever follows the vectors in memory. This can
- *       set the FP exception flags, but those lanes are never stored.
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_core_l1().
+ * @brief c[i] = a[i] / b[i] for i in [0, n), on the calling core.
+ * @param a Dividend vector.
+ * @param b Divisor vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32 or FP16 (FP8 has no divider).
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -660,15 +494,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Divide two vectors in L1 element by element, across the compute
- *        cores of the cluster.
- * @details Same operation as snrt_vv_div_core_l1(), with the work split
- *          as in snrt_vv_add_l1().
- * @return As snrt_vv_div_core_l1(): false for FP8.
- * @note Parameters, preconditions and the other notes: as in
- *       snrt_vv_add_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_div_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -677,13 +503,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_div_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_div_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_div_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -692,12 +512,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_div_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_div_padded_core_l1().
- * @pre As snrt_vv_div_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_div_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -707,16 +522,8 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_div_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_div_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_div_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_div_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -727,9 +534,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_div_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_div_padded_l1().
+ * @brief Like snrt_vv_div_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -744,15 +549,16 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_auto_l1(const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Take the minimum of two vectors in L1 element by element, on the
- *        calling core only.
- * @details c[i] = min(a[i], b[i]) for i in [0, n). FP64 uses fmin.d; FP32,
- *          FP16 and FP8 use vfmin. The result is one of the two operands:
- *          nothing is rounded.
- * @note NaN and signed-zero handling follows the FP backend's min/max
- *       semantics. The FP rounding mode does not apply to this operation.
- * @note Parameters, return value, preconditions and the other notes: as in
- *       snrt_vv_add_core_l1().
+ * @brief c[i] = min(a[i], b[i]) for i in [0, n), on the calling core.
+ * @param a First input vector.
+ * @param b Second input vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
+ * @note NaNs and signed zeros follow the min and max of the FP backend;
+ *       nothing is rounded.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -760,14 +566,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Take the minimum of two vectors in L1 element by element, across the
- *        compute cores of the cluster.
- * @details Same operation as snrt_vv_min_core_l1(), with the work split as in
- *          snrt_vv_add_l1().
- * @note Parameters, return value, preconditions and the other notes: as in
- *       snrt_vv_add_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_min_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -776,13 +575,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_min_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_min_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_min_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -791,12 +584,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_min_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_min_padded_core_l1().
- * @pre As snrt_vv_min_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_min_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -806,16 +594,8 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_min_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_min_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_min_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_min_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -826,9 +606,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_min_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_min_padded_l1().
+ * @brief Like snrt_vv_min_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -844,15 +622,16 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_auto_l1(const void* a, const void* b,
 //------------------------------------------------------------------------------
 
 /**
- * @brief Take the maximum of two vectors in L1 element by element, on the
- *        calling core only.
- * @details c[i] = max(a[i], b[i]) for i in [0, n). FP64 uses fmax.d; FP32,
- *          FP16 and FP8 use vfmax. The result is one of the two operands:
- *          nothing is rounded.
- * @note NaN and signed-zero handling follows the FP backend's min/max
- *       semantics. The FP rounding mode does not apply to this operation.
- * @note Parameters, return value, preconditions and the other notes: as in
- *       snrt_vv_add_core_l1().
+ * @brief c[i] = max(a[i], b[i]) for i in [0, n), on the calling core.
+ * @param a First input vector.
+ * @param b Second input vector.
+ * @param c Output vector; may equal a or b.
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre a, b and c are in L1, eight-byte aligned, and cover n elements.
+ * @note NaNs and signed zeros follow the min and max of the FP backend;
+ *       nothing is rounded.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_core_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -860,14 +639,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_core_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Take the maximum of two vectors in L1 element by element, across the
- *        compute cores of the cluster.
- * @details Same operation as snrt_vv_max_core_l1(), with the work split as in
- *          snrt_vv_add_l1().
- * @note Parameters, return value, preconditions and the other notes: as in
- *       snrt_vv_add_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_max_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_l1(const void* a, const void* b, void* c,
                                     size_t n, precision_t precision) {
@@ -876,13 +648,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_max_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs.
- * @pre As snrt_vv_max_core_l1(), with a, b and c covering n words.
+ * @brief Like snrt_vv_max_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -891,12 +657,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_max_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant.
- * @details n is a number of WORDS; see snrt_vv_max_padded_core_l1().
- * @pre As snrt_vv_max_l1(), with a, b and c covering n words.
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_max_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_l1(const void* a, const void* b,
                                             void* c, size_t n,
@@ -906,16 +667,8 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief snrt_vv_max_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments, like
- *          snrt_vv_max_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns. The
- *          threshold is measured: the length where eight cores start to be
- *          faster than one.
- * @pre As snrt_vv_max_l1(). There is no barrier inside: before using
- *      the result on another core, synchronize.
+ * @brief Like snrt_vv_max_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
                                          size_t n, precision_t precision) {
@@ -926,9 +679,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief snrt_vv_max_auto_l1() on data the caller has padded to whole
- *        64-bit words: n is a number of WORDS. Caller-padded variant.
- * @pre As snrt_vv_max_padded_l1().
+ * @brief Like snrt_vv_max_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -943,22 +694,16 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 // axpy
 //------------------------------------------------------------------------------
 
-// axpy (z = alpha * x + y) is not one of the operations of the table above: it
-// has a scalar operand, and in the packed precisions it takes two instructions
-// per word (a multiply and an add), so its code is separate.
+// axpy has a scalar operand and, in the packed precisions, two instructions
+// per word, so it has its own code. Two, because vfmac accumulates into its
+// destination and a stream register is read or written, never both: y cannot
+// stream in and out of one register. FP64 has fmadd.d, with three separate
+// operands.
 //
-// Why two instructions: vfmac accumulates into its destination register, and
-// an SSR register is either a read stream or a write stream, never both, so y
-// cannot be streamed in and out of the same register through vfmac. The result
-// goes to a third stream, which can point to y (in place) or to another
-// vector. FP64 has a fused multiply-add with three independent operands, and
-// needs only one instruction.
-//
-// The multiply and the add that uses its result depend on each other. Measured
-// on this hardware (sw/tests/src/fpu_latency.c), the latency is 4 cycles, and
-// four independent multiply-adds in flight reach one instruction per cycle.
-// So the packed loop handles SNRT_AXPY_UNROLL words per iteration: that many
-// multiplies into separate temporaries, then that many adds.
+// Each add depends on its multiply: the packed loop issues SNRT_AXPY_UNROLL
+// multiplies into separate temporaries, then their adds, to hide the FPU
+// latency. SNRT_AXPY_UNROLL must match the instructions of
+// SNRT_AXPY_LOOP_GROUPS_ASM.
 #define SNRT_AXPY_UNROLL 4
 
 // FP64: ft2 = ft0 * scalar + ft1, one fused instruction per word. words > 0.
@@ -970,9 +715,8 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
         : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar) \
         : "ft0", "ft1", "ft2", "memory")
 
-// Packed: SNRT_AXPY_UNROLL (4) words per iteration, groups iterations.
-// ft2 = (ft0 * scalar) + ft1, with temporaries ft3 ... ft6. The reads of ft0
-// and ft1 and the writes of ft2 are in stream order. groups > 0.
+// Packed: ft2 = ft0 * scalar + ft1, SNRT_AXPY_UNROLL words per iteration
+// through the temporaries ft3 to ft6, groups iterations. groups > 0.
 #define SNRT_AXPY_LOOP_GROUPS_ASM(mul, add, groups, scalar)          \
     asm volatile(                                                    \
         "frep.o %[n_frep], 8, 0, 0 \n"                               \
@@ -988,8 +732,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
         : [ n_frep ] "r"(groups - 1), [ s ] "f"(scalar)              \
         : "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "memory")
 
-// Packed: one word per iteration, `rem` iterations (the words that do not
-// fill a group). rem > 0.
+// Packed: one word per iteration, for the words after the last group. rem > 0.
 #define SNRT_AXPY_LOOP_REST_ASM(mul, add, rem, scalar) \
     asm volatile(                                      \
         "frep.o %[n_frep], 2, 0, 0 \n"                 \
@@ -1092,8 +835,7 @@ SNRT_VEC_INLINE void snrt_vv_axpy_word(precision_t precision, const void* in0,
 #undef SNRT_AXPY_BY_PACKED_PRECISION
 
 /**
- * @brief Implementation of the axpy functions: the same split as
- *        snrt_vv_impl() (see there for core, cores_log2 and padded).
+ * @brief Implementation of the axpy functions, split as in snrt_vv_impl().
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
                                        const void* y, void* z, size_t n,
@@ -1146,36 +888,17 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
 }
 
 /**
- * @brief Compute z = alpha * x + y for vectors in L1, on the calling core
- *        only.
- * @details Whole 64-bit words are processed by an SSR/FREP loop: x and y are
- *          streamed in, and z is streamed out. FP64 uses one fused
- *          multiply-add per word (fmadd.d); the packed precisions use a
- *          multiply (vfmul.r) and an add (vfadd), four words per loop
- *          iteration to hide the FPU latency. The last, partial word, if any,
- *          is computed whole: the input words are read whole (they are aligned
- *          and in L1), and only the bytes of the n elements are written.
- * @param alpha Pointer to one element (the scalar), of the given precision,
- *              naturally aligned.
- * @param x Pointer to the first element of the first input vector.
- * @param y Pointer to the first element of the second input vector (the one
- *          that is added).
- * @param z Pointer to the first element of the output vector. Pass y to
- *          update y in place (the usual BLAS axpy); z may also equal x.
- *          Otherwise the regions must not overlap.
- * @param n Number of elements (not bytes).
- * @param precision Element precision: FP64, FP32, FP16 or FP8.
- * @return True if the precision is recognized; false otherwise, without
- *         accessing the buffers.
- * @pre x, y and z point into L1 (TCDM), are eight-byte aligned and cover n
- *      elements. Addresses must be reachable by native CPU loads and stores.
- * @pre SSR is disabled, and the calling core supports the selected
- *      instruction.
- * @note The packed precisions round twice (the product, then the sum), so the
- *       result can differ in the last bit from a fused multiply-add. FP64 is
- *       fused (one rounding). The current FP rounding mode is used.
- * @note The FP pipeline is drained before returning, so this core's stores are
- *       complete. The caller synchronizes with other cores and DMA transfers.
+ * @brief z[i] = alpha * x[i] + y[i] for i in [0, n), on the calling core.
+ * @param alpha The scalar: one element of the precision, naturally aligned.
+ * @param x Vector multiplied by alpha.
+ * @param y Vector added.
+ * @param z Output vector; may equal x or y (y for the usual in-place axpy).
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @return False if the precision is not supported.
+ * @pre x, y and z are in L1, eight-byte aligned, and cover n elements.
+ * @note FP64 is fused (one rounding); the packed precisions round the product,
+ *       then the sum.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_core_l1(const void* alpha, const void* x,
                                           const void* y, void* z, size_t n,
@@ -1184,24 +907,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_core_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief Compute z = alpha * x + y for vectors in L1, across the compute cores
- *        of the cluster.
- * @details Same operation as snrt_vv_axpy_core_l1(). The 64-bit words are dealt
- *          out to the eight compute cores in turns (core c takes words c,
- *          c + 8, c + 16, ...), which avoids most bank conflicts; the
- *          partial last word, if any, goes to the core whose turn it is.
- *          Cores that are given no work return immediately. No core touches
- *          another core's elements.
- * @return True if the precision is recognized; false otherwise, without
- *         accessing the buffers.
- * @pre Every core of the cluster calls this with the same arguments. The DMA
- *      core returns immediately, as it does not run the packed-FP
- *      instructions.
- * @pre Same pointer and mode preconditions as snrt_vv_axpy_core_l1().
- * @note There is no barrier inside. Before reading the result from another
- *       core or by DMA, synchronize with snrt_cluster_hw_barrier().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_axpy_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_l1(const void* alpha, const void* x,
                                      const void* y, void* z, size_t n,
@@ -1211,13 +917,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief snrt_vv_axpy_core_l1() on vectors that fill whole 64-bit words, on the
- *        calling core only. Caller-padded variant.
- * @details n is a number of WORDS. If the vectors have a partial last word,
- *          the caller has made room for all of it: the elements after the
- *          vector's last one are read, and written to z (meaningless values).
- *          No tail code runs.
- * @pre As snrt_vv_axpy_core_l1(), with x, y and z covering n words.
+ * @brief Like snrt_vv_axpy_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_padded_core_l1(const void* alpha,
                                                  const void* x, const void* y,
@@ -1227,11 +927,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_core_l1(const void* alpha,
 }
 
 /**
- * @brief snrt_vv_axpy_l1() on vectors that fill whole 64-bit words, across the
- *        compute cores. Caller-padded variant: n is a number of WORDS, see
- *        snrt_vv_axpy_padded_core_l1().
- * @note Memory layout: see "Memory layout" in the description of this file;
- *       the distances between a, b and c modulo 32 words matter.
+ * @brief Like snrt_vv_axpy_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_padded_l1(const void* alpha, const void* x,
                                             const void* y, void* z, size_t n,
@@ -1241,13 +937,8 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief snrt_vv_axpy_l1() with the number of cores chosen by the length.
- * @details Every compute core calls it, with the same arguments. A vector
- *          shorter than the measured threshold of
- *          snrt_vec_min_words_multicore() (the partial last word counts as a
- *          word) is done by core 0 alone and the other cores return at once;
- *          a longer one is split among the eight cores in turns.
- * @pre As snrt_vv_axpy_l1(). No barrier inside.
+ * @brief Like snrt_vv_axpy_core_l1(), on one core or eight, chosen by the
+ *        length.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_auto_l1(const void* alpha, const void* x,
                                           const void* y, void* z, size_t n,
@@ -1259,8 +950,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_auto_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief snrt_vv_axpy_auto_l1() on data the caller has padded to whole 64-bit
- *        words: n is a number of WORDS. Caller-padded variant.
+ * @brief Like snrt_vv_axpy_auto_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_padded_auto_l1(const void* alpha,
                                                  const void* x, const void* y,
@@ -1270,4 +960,3 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_auto_l1(const void* alpha,
         alpha, x, y, z, n, precision, snrt_vec_core_idx(),
         snrt_vec_auto_cores_log2(SNRT_VEC_COST_AXPY, n, precision, true), true);
 }
-
