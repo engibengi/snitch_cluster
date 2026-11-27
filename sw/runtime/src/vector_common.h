@@ -1,6 +1,8 @@
 /**
  * @file
- * @brief Shared helpers for the Snitch vector operations (vector_*.h).
+ * @brief Helpers shared by the vector headers (vector_*_l1.h): core indices,
+ *        precision, the one-core or eight-core choice, the split of the words
+ *        among the cores, the streams, and the partial last word.
  */
 
 #pragma once
@@ -15,12 +17,8 @@
 #include "types.h"
 
 /**
- * @brief Always inline: every function of the vector headers (helpers,
- *        implementations and public functions) uses it.
- * @details When the precision and the mode are constants at the call site, the
- *          choices made on them in the code disappear, and the result is as
- *          good as a function written for that precision. When they are
- *          run-time values, the code is inlined with the choices in it.
+ * @brief Always inline, used by every function of the vector headers: with a
+ *        constant precision and mode at the call, the code folds to that case.
  */
 #define SNRT_VEC_INLINE static inline __attribute__((always_inline))
 
@@ -29,36 +27,26 @@
 //==============================================================================
 
 /**
- * @brief Number of compute cores of the cluster, as a compile-time constant,
- *        from the cluster configuration. Same value as
- *        snrt_cluster_compute_core_num().
- * @details The runtime functions (snrt_cluster_core_idx() and the like) are
- *          defined inline in team.h, which snrt.h includes. This header does
- *          not include snrt.h (the runtime headers avoid including it, to
- *          prevent circular includes), so it only sees their declarations when
- *          it is included first; then each use would be a call to the
- *          out-of-line copy, and the core count would not be a constant. The
- *          helpers below do not depend on the include order.
+ * @brief Number of compute cores, as a compile-time constant (same value as
+ *        snrt_cluster_compute_core_num()).
+ * @details The runtime functions are inline in team.h, which this header
+ *          cannot include; without it they would be out-of-line calls, and the
+ *          count would not be a constant. Same reason for the helpers below.
  */
 #define SNRT_VEC_COMPUTE_CORES \
     (SNRT_CLUSTER_CORE_NUM - SNRT_CLUSTER_DM_CORE_NUM)
 
 /**
- * @brief Base-2 logarithm of SNRT_VEC_COMPUTE_CORES: the multicore functions
- *        split the words with shifts and masks, so the number of compute cores
- *        must be a power of two (eight in the current configuration).
+ * @brief Base-2 logarithm of SNRT_VEC_COMPUTE_CORES. The split uses shifts and
+ *        masks, so the count must be a power of two.
  */
 #define SNRT_VEC_COMPUTE_CORES_LOG2 3
 static_assert(SNRT_VEC_COMPUTE_CORES == (1 << SNRT_VEC_COMPUTE_CORES_LOG2),
               "the multicore vector functions are written for eight cores");
 
 /**
- * @brief Index of the calling core within the cluster (0 ... cores - 1),
- *        read from the hart id. Same value as snrt_cluster_core_idx().
- * @details With a single cluster, the index is the hart id minus the first
- *          hart id; with several clusters, it is taken modulo the number of
- *          cores of a cluster (a constant, so a multiplication, not a
- *          division).
+ * @brief Index of the calling core in the cluster (same value as
+ *        snrt_cluster_core_idx()).
  */
 SNRT_VEC_INLINE size_t snrt_vec_core_idx() {
     uint32_t hartid;
@@ -71,8 +59,8 @@ SNRT_VEC_INLINE size_t snrt_vec_core_idx() {
 }
 
 /**
- * @brief True on the compute cores (not on the DMA core). Same value as
- *        snrt_is_compute_core().
+ * @brief True on a compute core, false on the DMA core (same value as
+ *        snrt_is_compute_core()).
  */
 SNRT_VEC_INLINE bool snrt_vec_is_compute_core() {
     return snrt_vec_core_idx() < SNRT_VEC_COMPUTE_CORES;
@@ -83,7 +71,7 @@ SNRT_VEC_INLINE bool snrt_vec_is_compute_core() {
 //==============================================================================
 
 /**
- * @brief True if a precision is one of FP64, FP32, FP16 or FP8.
+ * @brief True for FP64, FP32, FP16 and FP8.
  */
 SNRT_VEC_INLINE bool snrt_vec_is_valid_precision(precision_t precision) {
     return precision == FP64 || precision == FP32 || precision == FP16 ||
@@ -91,12 +79,9 @@ SNRT_VEC_INLINE bool snrt_vec_is_valid_precision(precision_t precision) {
 }
 
 /**
- * @brief Base-2 logarithm of snrt_vec_lanes(): FP64 = 0, FP32 = 1, FP16 = 2,
- *        FP8 = 3.
- * @details Comparisons, no table: constant data is linked into L3, and a load
- *          from it stalls. Folds to a constant when the
- *          precision is known at compile time.
- * @pre The precision is valid (see snrt_vec_is_valid_precision()).
+ * @brief Base-2 logarithm of snrt_vec_lanes(): FP64 0, FP32 1, FP16 2, FP8 3.
+ * @details Comparisons, not a table: constant data is in L3, slow to load.
+ * @pre The precision is valid.
  */
 SNRT_VEC_INLINE unsigned snrt_vec_lanes_log2(precision_t precision) {
     return precision == FP64 ? 0u : precision == FP32 ? 1u
@@ -104,25 +89,17 @@ SNRT_VEC_INLINE unsigned snrt_vec_lanes_log2(precision_t precision) {
 }
 
 /**
- * @brief Number of elements of a given precision in one 64-bit word: 1, 2, 4
- *        or 8. A power of two, so a vector of n elements has
- *        n >> snrt_vec_lanes_log2() whole words and n & (lanes - 1) elements
- *        left over, without any division.
- * @pre The precision is valid (see snrt_vec_is_valid_precision()).
+ * @brief Elements per 64-bit word: 1, 2, 4 or 8.
+ * @pre The precision is valid.
  */
 SNRT_VEC_INLINE size_t snrt_vec_lanes(precision_t precision) {
     return (size_t)1 << snrt_vec_lanes_log2(precision);
 }
 
 /**
- * @brief A switch on @p precision that expands the macro ASM with the
- *        instruction of that precision: instr_64, instr_32, instr_16 or
- *        instr_8, followed by the other arguments: ASM(instr, ...). Nothing
- *        for an invalid precision.
- * @details Used by the operation macros of the vector headers, which hold the
- *          inline assembly of one operation with the instruction as their
- *          first parameter and every variable they use as the others. With a
- *          constant precision only one case is left.
+ * @brief Switch on @p precision that expands ASM(instr, ...) with the
+ *        instruction of that precision and the other arguments. Nothing for an
+ *        invalid precision.
  */
 #define SNRT_VEC_ASM_BY_PRECISION(precision, ASM, instr_64, instr_32, \
                                   instr_16, instr_8, ...)             \
@@ -144,15 +121,12 @@ SNRT_VEC_INLINE size_t snrt_vec_lanes(precision_t precision) {
     }
 
 //==============================================================================
-// One core or eight (the automatic functions)
+// One core or eight (the _auto functions)
 //==============================================================================
 
 /**
- * @brief Classes of element-wise operations with the same crossover between
- *        one core and eight cores.
- * @details Eight cores cost a few cycles more than one for the set-up, and
- *          save (words per core) * (cycles per word of the operation); the
- *          length where they start to pay depends on the cycles per word.
+ * @brief Operations with the same crossover between one core and eight: it
+ *        depends on the cycles per word.
  */
 typedef enum {
     SNRT_VEC_COST_SIMPLE,  // add, sub, mul, min, max: one cycle per word
@@ -161,14 +135,9 @@ typedef enum {
 } snrt_vec_cost_class_t;
 
 /**
- * @brief Length, in 64-bit words, from which the automatic functions use the
- *        eight compute cores instead of one.
- * @details Measured with `vector_*_crossover_latency_l1` (lengths 1 to 24
- *          words, all precisions, whole and with a partial word, data that is
- *          not zero): for each class, the threshold that loses the fewest
- *          cycles, summed over all the measured lengths, against always picking
- *          the faster function. Results and the losses left:
- *          paper_notes/ELEMENTWISE_LATENCY.md, section 11.
+ * @brief Length, in words, from which the _auto functions use eight cores.
+ * @details Measured: the threshold that loses the fewest cycles against always
+ *          picking the faster of one core and eight.
  */
 SNRT_VEC_INLINE size_t snrt_vec_min_words_multicore(snrt_vec_cost_class_t cls,
                                                precision_t precision,
@@ -179,11 +148,9 @@ SNRT_VEC_INLINE size_t snrt_vec_min_words_multicore(snrt_vec_cost_class_t cls,
 }
 
 /**
- * @brief Whether the automatic functions use the eight compute cores (true) or
- *        one core (false) for a vector of n elements.
- * @details True from snrt_vec_min_words_multicore() words. With padded set, n
- *          is a number of words; otherwise a partial last word counts as a
- *          word.
+ * @brief True if the _auto functions use eight cores for @p n.
+ * @param n Elements, or words with @p padded (a partial last word counts as a
+ *          word).
  */
 SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
                                             precision_t precision,
@@ -196,9 +163,8 @@ SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
 }
 
 /**
- * @brief Base-2 logarithm of the number of cores chosen by
- *        snrt_vec_use_multicore(): SNRT_VEC_COMPUTE_CORES_LOG2 (eight cores)
- *        or 0 (one core).
+ * @brief snrt_vec_use_multicore() as a base-2 logarithm of the core count:
+ *        SNRT_VEC_COMPUTE_CORES_LOG2 or 0.
  */
 SNRT_VEC_INLINE size_t snrt_vec_auto_cores_log2(snrt_vec_cost_class_t cls,
                                                 size_t n, precision_t precision,
@@ -213,15 +179,9 @@ SNRT_VEC_INLINE size_t snrt_vec_auto_cores_log2(snrt_vec_cost_class_t cls,
 //==============================================================================
 
 /**
- * @brief Number of words of a core in the interleaved split, the split of every
- *        multicore function: with 2^cores_log2 cores, core c takes the words c,
- *        c + cores, c + 2 cores, ... below @p words (stride cores * 8 bytes).
- * @details The cores then read and write different banks of the memory at the
- *          same time (no bank conflicts between them), and the split costs
- *          shifts and a mask, no division.
- * @param words Number of whole words of the vector.
- * @param core Index of the calling core, in [0, 2^cores_log2).
- * @param cores_log2 Base-2 logarithm of the number of cores.
+ * @brief Words of @p core in the interleaved split used by the library: core c
+ *        takes the words c, c + cores, c + 2 cores, ... below @p words.
+ * @details The cores then hit different memory banks at the same time.
  */
 SNRT_VEC_INLINE size_t snrt_vec_split_interleaved(size_t words, size_t core,
                                                   size_t cores_log2) {
@@ -229,31 +189,19 @@ SNRT_VEC_INLINE size_t snrt_vec_split_interleaved(size_t words, size_t core,
 }
 
 /**
- * @brief The core that takes the partial last word in the interleaved split:
- *        the one whose turn comes next after the whole words (the partial word
- *        has the index @p words).
- * @param words Number of whole words of the vector.
- * @param cores_log2 Base-2 logarithm of the number of cores.
+ * @brief Core that takes the partial last word in the interleaved split: the
+ *        one whose turn is next after the @p words whole words.
  */
 SNRT_VEC_INLINE size_t snrt_vec_tail_owner(size_t words, size_t cores_log2) {
     return words & (((size_t)1 << cores_log2) - 1);
 }
 
 /**
- * @brief Split @p words 64-bit words among @p cores cores, in order (the
- *        contiguous split).
- * @details Core i gets a contiguous range. The first (words % cores) cores get
- *          one word more than the others, so all words are covered and the
- *          ranges differ in size by at most one word.
- * @note The library does not use it (it uses snrt_vec_split_interleaved()).
- *       Only the tests, the latency measurements and the experiments use it,
- *       as the reference split of the hand-written baselines and of the
- *       earlier versions; to be removed with them once the library is stable.
- * @param words Total number of words.
- * @param core Index of this core among the participating cores.
- * @param cores Number of participating cores.
- * @param first Output: index of the first word assigned to this core.
- * @param count Output: number of words assigned to this core (may be zero).
+ * @brief Contiguous split: core @p core of @p cores gets the range
+ *        [*first, *first + *count); the first words % cores cores get one word
+ *        more.
+ * @note Not used by the library, only by the tests and experiments as the
+ *       reference split. To be removed once the library is stable.
  */
 SNRT_VEC_INLINE void snrt_vec_split_contiguous(size_t words, size_t core,
                                                size_t cores, size_t* first,
@@ -265,14 +213,9 @@ SNRT_VEC_INLINE void snrt_vec_split_contiguous(size_t words, size_t core,
 }
 
 /**
- * @brief snrt_vec_split_contiguous() for a number of cores that is a power of
- *        two, given as its base-2 logarithm: shifts and masks, no division.
+ * @brief snrt_vec_split_contiguous() with 2^cores_log2 cores, without
+ *        division.
  * @note Not used by the library, as snrt_vec_split_contiguous().
- * @param words Number of words to divide.
- * @param core Index of the calling core, in [0, 2^cores_log2).
- * @param cores_log2 Base-2 logarithm of the number of cores.
- * @param first Output: index of the first word of the core.
- * @param count Output: number of words of the core.
  */
 SNRT_VEC_INLINE void snrt_vec_split_contiguous_log2(size_t words, size_t core,
                                                     size_t cores_log2,
@@ -288,20 +231,14 @@ SNRT_VEC_INLINE void snrt_vec_split_contiguous_log2(size_t words, size_t core,
 // Streams (SSR)
 //==============================================================================
 
-// snrt_vec_stream_init_*() configures the data movers and enables stream mode
-// (snrt_ssr_enable()); snrt_vec_stream_deinit() waits for the FPU and disables
-// stream mode. Not named enable/disable because they do more than
+// init configures the data movers and enables stream mode; deinit waits for
+// the FPU and disables it. Not named enable/disable: they do more than
 // snrt_ssr_enable() and snrt_ssr_disable().
 
 /**
- * @brief Configure the streams for one input and one output, and enable them:
- *        SSR data mover 0 reads @p words words from @p src and data mover 1
- *        writes @p words words to @p dst, with @p stride_bytes between
- *        consecutive words of each (sizeof(uint64_t) for consecutive words).
- * @details The streams are consumed by a hardware loop (frep) that reads ft0
- *          and writes ft1. Call snrt_vec_stream_deinit() afterwards.
- * @pre words > 0, both pointers are eight-byte aligned and the stride is a
- *      multiple of eight bytes.
+ * @brief Stream @p words words from @p src (ft0) and to @p dst (ft1),
+ *        @p stride_bytes apart, and enable stream mode.
+ * @pre words > 0; pointers and stride are multiples of eight bytes.
  */
 SNRT_VEC_INLINE void snrt_vec_stream_init_1in_1out(const void* src, void* dst,
                                                    size_t words,
@@ -314,15 +251,9 @@ SNRT_VEC_INLINE void snrt_vec_stream_init_1in_1out(const void* src, void* dst,
 }
 
 /**
- * @brief Configure the streams for two inputs and one output, and enable them:
- *        SSR data movers 0 and 1 read @p words words from @p src0 and @p src1,
- *        and data mover 2 writes @p words words to @p dst, with @p stride_bytes
- *        between consecutive words of each (sizeof(uint64_t) for consecutive
- *        words).
- * @details The streams are consumed by a hardware loop (frep) that reads ft0
- *          and ft1 and writes ft2. Call snrt_vec_stream_deinit() afterwards.
- * @pre words > 0, all the pointers are eight-byte aligned and the stride is a
- *      multiple of eight bytes.
+ * @brief Stream @p words words from @p src0 (ft0) and @p src1 (ft1) and to
+ *        @p dst (ft2), @p stride_bytes apart, and enable stream mode.
+ * @pre As snrt_vec_stream_init_1in_1out().
  */
 SNRT_VEC_INLINE void snrt_vec_stream_init_2in_1out(const void* src0,
                                                    const void* src1, void* dst,
@@ -336,14 +267,9 @@ SNRT_VEC_INLINE void snrt_vec_stream_init_2in_1out(const void* src0,
 }
 
 /**
- * @brief Configure the streams for two inputs and no output, and enable them:
- *        SSR data movers 0 and 1 read @p words words from @p src0 and @p src1,
- *        with @p stride_bytes between consecutive words (sizeof(uint64_t) for
- *        consecutive words).
- * @details The streams are consumed by a hardware loop (frep) that reads ft0
- *          and ft1. Call snrt_vec_stream_deinit() afterwards.
- * @pre words > 0, both pointers are eight-byte aligned and the stride is a
- *      multiple of eight bytes.
+ * @brief Stream @p words words from @p src0 (ft0) and @p src1 (ft1),
+ *        @p stride_bytes apart, and enable stream mode.
+ * @pre As snrt_vec_stream_init_1in_1out().
  */
 SNRT_VEC_INLINE void snrt_vec_stream_init_2in(const void* src0,
                                               const void* src1, size_t words,
@@ -356,12 +282,8 @@ SNRT_VEC_INLINE void snrt_vec_stream_init_2in(const void* src0,
 }
 
 /**
- * @brief Undo snrt_vec_stream_init_*(): wait for the FP pipeline to drain
- *        (the loop has consumed and produced every element), then switch ft0
- *        to ft2 back from stream registers to ordinary registers
- *        (snrt_ssr_disable()).
- * @details Nothing is interrupted: the streams end by themselves when their
- *          word count runs out.
+ * @brief Wait for the FPU to finish the loop, then disable stream mode. The
+ *        streams have already ended by themselves.
  */
 SNRT_VEC_INLINE void snrt_vec_stream_deinit() {
     snrt_fpu_fence();
@@ -377,21 +299,12 @@ typedef uint32_t __attribute__((may_alias, aligned(4))) snrt_vec_u32_alias;
 typedef uint16_t __attribute__((may_alias, aligned(2))) snrt_vec_u16_alias;
 
 /**
- * @brief Load the first @p bytes bytes (1 to 7) of a vector's partial last
- *        word into a word that is otherwise zero, so that the partial word can
- *        be processed like a whole one. Used by the dot product, whose sum
- *        needs the zeros (the element-wise functions read the word whole).
- * @details The whole aligned word is read with two integer loads (the vector
- *          is eight-byte aligned and in L1, so the word exists and reading it
- *          has no effect), the bytes after the vector are masked off, and the
- *          two halves are stored into @p word. No branch: with a constant
- *          precision most of the masks fold (FP32: bytes is always 4). No
- *          function call: a call to memcpy would make the whole function
- *          non-leaf, and the compiler would then save and restore a dozen
- *          registers at every call, even when there is no partial word.
- * @param word Output, eight-byte aligned.
- * @param src Pointer to the partial word, eight-byte aligned, in L1.
- * @param bytes Bytes of the partial word that belong to the vector, 1 to 7.
+ * @brief Copy the first @p bytes (1 to 7) of the partial word at @p src to
+ *        @p word, with the other bytes zero. Used by the dot product, whose sum
+ *        needs the zeros.
+ * @details Reads the whole word (aligned, in L1, so it exists) and masks it,
+ *          without branches. No memcpy: a call would make the caller non-leaf
+ *          and add register saves to every call.
  */
 SNRT_VEC_INLINE void snrt_vec_tail_load(uint64_t* word, const void* src,
                                         size_t bytes) {
@@ -407,16 +320,10 @@ SNRT_VEC_INLINE void snrt_vec_tail_load(uint64_t* word, const void* src,
 }
 
 /**
- * @brief Copy the first @p bytes bytes (0 to 7) of a word to a vector's partial
- *        last word, so that nothing after the vector is written.
- * @details Integer loads and stores of 4, 2 and 1 bytes. When @p word was
- *          written by an FP store just before, the loads wait for it by
- *          themselves (the core holds an integer load until the FP stores to
- *          the same address have retired), so no fence is needed. How the
- *          element-wise functions use it: snrt_vv_impl().
- * @param dst Pointer to the partial word of the vector, eight-byte aligned.
- * @param word Source, eight-byte aligned.
- * @param bytes Bytes to copy, 0 to 7.
+ * @brief Copy the first @p bytes (0 to 7) of @p word to the partial word at
+ *        @p dst, writing nothing after the vector.
+ * @details Integer loads of @p word wait by themselves for an earlier FP store
+ *          to it (the core holds them until it retires): no fence needed.
  */
 SNRT_VEC_INLINE void snrt_vec_tail_store(void* dst, const uint64_t* word,
                                          size_t bytes) {
@@ -436,15 +343,10 @@ SNRT_VEC_INLINE void snrt_vec_tail_store(void* dst, const uint64_t* word,
 }
 
 /**
- * @brief The fence at the end of an element-wise function, after its last FP
- *        store.
- * @details With FREP it is empty: snrt_vec_stream_deinit() has already waited
- *          for the stream, and the partial word, if any, is read back from its
- *          temporary word by integer loads, which the core holds until the FP
- *          store to that address has retired (its consistency address queue,
- *          `caq` in snitch.sv), so a second fence is not needed. Without
- *          FREP the words are stored by fsd, which nothing waits for: a real
- *          fence.
+ * @brief Fence at the end of an element-wise function.
+ * @details Empty with FREP: snrt_vec_stream_deinit() has waited for the stream,
+ *          and the partial word is read back by integer loads, which wait for
+ *          its FP store. Without FREP, nothing waits for the fsd stores.
  */
 SNRT_VEC_INLINE void snrt_vec_final_fence() {
 #ifndef SNRT_SUPPORTS_FREP
