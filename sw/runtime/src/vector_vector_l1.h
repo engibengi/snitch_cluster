@@ -82,27 +82,28 @@ typedef enum {
 } snrt_vv_op_t;
 
 // Hardware loop over three streams: ft2 = instruction(ft0, ft1). ft0 and ft1
-// stream the two source vectors and ft2 streams the destination.
-// Expects `words` in the caller.
-#define SNRT_VV_LOOP_ASM(instruction)                      \
-    asm volatile(                                          \
-        "frep.o %[n_frep], 1, 0, 0 \n"                     \
-        instruction " ft2, ft0, ft1 \n"                    \
-        :                                                  \
-        : [ n_frep ] "r"(words - 1)                        \
+// stream the two source vectors and ft2 streams the destination. words > 0.
+#define SNRT_VV_LOOP_ASM(instruction, words) \
+    asm volatile(                            \
+        "frep.o %[n_frep], 1, 0, 0 \n"       \
+        instruction " ft2, ft0, ft1 \n"      \
+        :                                    \
+        : [ n_frep ] "r"(words - 1)          \
         : "ft0", "ft1", "ft2", "memory")
 
-// One word, without streaming: out = instruction(in0, in1). Expects `in0`,
-// `in1`, `out`, and the temporaries `x`, `y` and `o` in the caller.
-#define SNRT_VV_WORD_ASM(instruction)                      \
-    asm volatile(                                          \
-        "fld %[x], 0(%[in0]) \n"                           \
-        "fld %[y], 0(%[in1]) \n"                           \
-        instruction " %[o], %[x], %[y] \n"                 \
-        "fsd %[o], 0(%[out]) \n"                           \
-        : [ x ] "=&f"(x), [ y ] "=&f"(y), [ o ] "=&f"(o)   \
-        : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out) \
-        : "ft0", "ft1", "ft2", "memory")
+// One word, without streaming: out = instruction(in0, in1).
+#define SNRT_VV_WORD_ASM(instruction, in0, in1, out)               \
+    do {                                                           \
+        double x_, y_, o_;                                         \
+        asm volatile(                                              \
+            "fld %[x], 0(%[in0]) \n"                               \
+            "fld %[y], 0(%[in1]) \n"                               \
+            instruction " %[o], %[x], %[y] \n"                     \
+            "fsd %[o], 0(%[out]) \n"                               \
+            : [ x ] "=&f"(x_), [ y ] "=&f"(y_), [ o ] "=&f"(o_)    \
+            : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out) \
+            : "ft0", "ft1", "ft2", "memory");                      \
+    } while (0)
 
 /**
  * @brief Check that an operation exists for a precision.
@@ -127,27 +128,27 @@ SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
     switch (op) {
         case SNRT_VV_ADD:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fadd.d",
-                                      "vfadd.s", "vfadd.h", "vfadd.b");
+                                      "vfadd.s", "vfadd.h", "vfadd.b", words);
             break;
         case SNRT_VV_SUB:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fsub.d",
-                                      "vfsub.s", "vfsub.h", "vfsub.b");
+                                      "vfsub.s", "vfsub.h", "vfsub.b", words);
             break;
         case SNRT_VV_MUL:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmul.d",
-                                      "vfmul.s", "vfmul.h", "vfmul.b");
+                                      "vfmul.s", "vfmul.h", "vfmul.b", words);
             break;
         case SNRT_VV_DIV:
             // No FP8 here: vfdiv.b is not supported (see snrt_vv_supported).
             switch (precision) {
                 case FP64:
-                    SNRT_VV_LOOP_ASM("fdiv.d");
+                    SNRT_VV_LOOP_ASM("fdiv.d", words);
                     break;
                 case FP32:
-                    SNRT_VV_LOOP_ASM("vfdiv.s");
+                    SNRT_VV_LOOP_ASM("vfdiv.s", words);
                     break;
                 case FP16:
-                    SNRT_VV_LOOP_ASM("vfdiv.h");
+                    SNRT_VV_LOOP_ASM("vfdiv.h", words);
                     break;
                 default:
                     break;
@@ -155,11 +156,11 @@ SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
             break;
         case SNRT_VV_MIN:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmin.d",
-                                      "vfmin.s", "vfmin.h", "vfmin.b");
+                                      "vfmin.s", "vfmin.h", "vfmin.b", words);
             break;
         case SNRT_VV_MAX:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_LOOP_ASM, "fmax.d",
-                                      "vfmax.s", "vfmax.h", "vfmax.b");
+                                      "vfmax.s", "vfmax.h", "vfmax.b", words);
             break;
     }
 }
@@ -174,31 +175,33 @@ SNRT_VEC_INLINE void snrt_vv_loop(snrt_vv_op_t op, precision_t precision,
  */
 SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
                                   const void* in0, const void* in1, void* out) {
-    double x, y, o;
     switch (op) {
         case SNRT_VV_ADD:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fadd.d",
-                                      "vfadd.s", "vfadd.h", "vfadd.b");
+                                      "vfadd.s", "vfadd.h", "vfadd.b", in0, in1,
+                                      out);
             break;
         case SNRT_VV_SUB:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fsub.d",
-                                      "vfsub.s", "vfsub.h", "vfsub.b");
+                                      "vfsub.s", "vfsub.h", "vfsub.b", in0, in1,
+                                      out);
             break;
         case SNRT_VV_MUL:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmul.d",
-                                      "vfmul.s", "vfmul.h", "vfmul.b");
+                                      "vfmul.s", "vfmul.h", "vfmul.b", in0, in1,
+                                      out);
             break;
         case SNRT_VV_DIV:
             // No FP8 here: vfdiv.b is not supported (see snrt_vv_supported).
             switch (precision) {
                 case FP64:
-                    SNRT_VV_WORD_ASM("fdiv.d");
+                    SNRT_VV_WORD_ASM("fdiv.d", in0, in1, out);
                     break;
                 case FP32:
-                    SNRT_VV_WORD_ASM("vfdiv.s");
+                    SNRT_VV_WORD_ASM("vfdiv.s", in0, in1, out);
                     break;
                 case FP16:
-                    SNRT_VV_WORD_ASM("vfdiv.h");
+                    SNRT_VV_WORD_ASM("vfdiv.h", in0, in1, out);
                     break;
                 default:
                     break;
@@ -206,11 +209,13 @@ SNRT_VEC_INLINE void snrt_vv_word(snrt_vv_op_t op, precision_t precision,
             break;
         case SNRT_VV_MIN:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmin.d",
-                                      "vfmin.s", "vfmin.h", "vfmin.b");
+                                      "vfmin.s", "vfmin.h", "vfmin.b", in0, in1,
+                                      out);
             break;
         case SNRT_VV_MAX:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VV_WORD_ASM, "fmax.d",
-                                      "vfmax.s", "vfmax.h", "vfmax.b");
+                                      "vfmax.s", "vfmax.h", "vfmax.b", in0, in1,
+                                      out);
             break;
     }
 }
@@ -967,104 +972,112 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 // multiplies into separate temporaries, then that many adds.
 #define SNRT_AXPY_UNROLL 4
 
-// FP64: ft2 = ft0 * scalar + ft1, one fused instruction per word. Expects
-// `words` and `scalar` in the caller.
-#define SNRT_AXPY_LOOP_FP64_ASM()                                         \
-    asm volatile(                                                         \
-        "frep.o %[n_frep], 1, 0, 0 \n"                                    \
-        "fmadd.d ft2, ft0, %[s], ft1 \n"                                  \
-        :                                                                 \
-        : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar)                    \
+// FP64: ft2 = ft0 * scalar + ft1, one fused instruction per word. words > 0.
+#define SNRT_AXPY_LOOP_FP64_ASM(words, scalar)         \
+    asm volatile(                                      \
+        "frep.o %[n_frep], 1, 0, 0 \n"                 \
+        "fmadd.d ft2, ft0, %[s], ft1 \n"               \
+        :                                              \
+        : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar) \
         : "ft0", "ft1", "ft2", "memory")
 
 // Packed: SNRT_AXPY_UNROLL (4) words per iteration, groups iterations.
 // ft2 = (ft0 * scalar) + ft1, with temporaries ft3 ... ft6. The reads of ft0
-// and ft1 and the writes of ft2 are in stream order. Expects `groups` and
-// `scalar` in the caller.
-#define SNRT_AXPY_LOOP_GROUPS_ASM(mul, add)                               \
-    asm volatile(                                                         \
-        "frep.o %[n_frep], 8, 0, 0 \n"                                    \
-        mul " ft3, ft0, %[s] \n"                                          \
-        mul " ft4, ft0, %[s] \n"                                          \
-        mul " ft5, ft0, %[s] \n"                                          \
-        mul " ft6, ft0, %[s] \n"                                          \
-        add " ft2, ft3, ft1 \n"                                           \
-        add " ft2, ft4, ft1 \n"                                           \
-        add " ft2, ft5, ft1 \n"                                           \
-        add " ft2, ft6, ft1 \n"                                           \
-        :                                                                 \
-        : [ n_frep ] "r"(groups - 1), [ s ] "f"(scalar)                   \
+// and ft1 and the writes of ft2 are in stream order. groups > 0.
+#define SNRT_AXPY_LOOP_GROUPS_ASM(mul, add, groups, scalar)          \
+    asm volatile(                                                    \
+        "frep.o %[n_frep], 8, 0, 0 \n"                               \
+        mul " ft3, ft0, %[s] \n"                                     \
+        mul " ft4, ft0, %[s] \n"                                     \
+        mul " ft5, ft0, %[s] \n"                                     \
+        mul " ft6, ft0, %[s] \n"                                     \
+        add " ft2, ft3, ft1 \n"                                      \
+        add " ft2, ft4, ft1 \n"                                      \
+        add " ft2, ft5, ft1 \n"                                      \
+        add " ft2, ft6, ft1 \n"                                      \
+        :                                                            \
+        : [ n_frep ] "r"(groups - 1), [ s ] "f"(scalar)              \
         : "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "memory")
 
 // Packed: one word per iteration, `rem` iterations (the words that do not
-// fill a group). Expects `rem` and `scalar` in the caller.
-#define SNRT_AXPY_LOOP_REST_ASM(mul, add)                                 \
-    asm volatile(                                                         \
-        "frep.o %[n_frep], 2, 0, 0 \n"                                    \
-        mul " ft3, ft0, %[s] \n"                                          \
-        add " ft2, ft3, ft1 \n"                                           \
-        :                                                                 \
-        : [ n_frep ] "r"(rem - 1), [ s ] "f"(scalar)                      \
+// fill a group). rem > 0.
+#define SNRT_AXPY_LOOP_REST_ASM(mul, add, rem, scalar) \
+    asm volatile(                                      \
+        "frep.o %[n_frep], 2, 0, 0 \n"                 \
+        mul " ft3, ft0, %[s] \n"                       \
+        add " ft2, ft3, ft1 \n"                        \
+        :                                              \
+        : [ n_frep ] "r"(rem - 1), [ s ] "f"(scalar)   \
         : "ft0", "ft1", "ft2", "ft3", "memory")
 
-// One word, without streaming: out = scalar * in0 + in1. Expects `in0`, `in1`,
-// `out`, `scalar`, and the temporaries `x`, `y`, `t` and `o` in the caller.
-#define SNRT_AXPY_WORD_ASM(mul, add)                                      \
-    asm volatile(                                                         \
-        "fld %[x], 0(%[in0]) \n"                                          \
-        "fld %[y], 0(%[in1]) \n"                                          \
-        mul " %[t], %[x], %[s] \n"                                        \
-        add " %[o], %[t], %[y] \n"                                        \
-        "fsd %[o], 0(%[out]) \n"                                          \
-        : [ x ] "=&f"(x), [ y ] "=&f"(y), [ t ] "=&f"(t), [ o ] "=&f"(o)  \
-        : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out),           \
-          [ s ] "f"(scalar)                                               \
-        : "ft0", "ft1", "ft2", "memory")
+// One word, without streaming: out = scalar * in0 + in1.
+#define SNRT_AXPY_WORD_ASM(mul, add, in0, in1, out, scalar)         \
+    do {                                                            \
+        double x_, y_, t_, o_;                                      \
+        asm volatile(                                               \
+            "fld %[x], 0(%[in0]) \n"                                \
+            "fld %[y], 0(%[in1]) \n"                                \
+            mul " %[t], %[x], %[s] \n"                              \
+            add " %[o], %[t], %[y] \n"                              \
+            "fsd %[o], 0(%[out]) \n"                                \
+            : [ x ] "=&f"(x_), [ y ] "=&f"(y_), [ t ] "=&f"(t_),    \
+              [ o ] "=&f"(o_)                                       \
+            : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out), \
+              [ s ] "f"(scalar)                                     \
+            : "ft0", "ft1", "ft2", "memory");                       \
+    } while (0)
 
 // The same, in FP64 (a fused multiply-add).
-#define SNRT_AXPY_WORD_FP64_ASM()                                         \
-    asm volatile(                                                         \
-        "fld %[x], 0(%[in0]) \n"                                          \
-        "fld %[y], 0(%[in1]) \n"                                          \
-        "fmadd.d %[o], %[x], %[s], %[y] \n"                               \
-        "fsd %[o], 0(%[out]) \n"                                          \
-        : [ x ] "=&f"(x), [ y ] "=&f"(y), [ o ] "=&f"(o)                  \
-        : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out),           \
-          [ s ] "f"(scalar)                                               \
-        : "ft0", "ft1", "ft2", "memory")
+#define SNRT_AXPY_WORD_FP64_ASM(in0, in1, out, scalar)              \
+    do {                                                            \
+        double x_, y_, o_;                                          \
+        asm volatile(                                               \
+            "fld %[x], 0(%[in0]) \n"                                \
+            "fld %[y], 0(%[in1]) \n"                                \
+            "fmadd.d %[o], %[x], %[s], %[y] \n"                     \
+            "fsd %[o], 0(%[out]) \n"                                \
+            : [ x ] "=&f"(x_), [ y ] "=&f"(y_), [ o ] "=&f"(o_)     \
+            : [ in0 ] "r"(in0), [ in1 ] "r"(in1), [ out ] "r"(out), \
+              [ s ] "f"(scalar)                                     \
+            : "ft0", "ft1", "ft2", "memory");                       \
+    } while (0)
 
-// Applies the macro ASM to the (multiply, add) instructions of the packed
-// precision in `precision` (in the caller).
-#define SNRT_AXPY_BY_PACKED_PRECISION(ASM)                                \
-    switch (precision) {                                                  \
-        case FP32:                                                        \
-            ASM("vfmul.r.s", "vfadd.s");                                  \
-            break;                                                        \
-        case FP16:                                                        \
-            ASM("vfmul.r.h", "vfadd.h");                                  \
-            break;                                                        \
-        case FP8:                                                         \
-            ASM("vfmul.r.b", "vfadd.b");                                  \
-            break;                                                        \
-        default:                                                          \
-            break;                                                        \
+// Expands ASM(mul, add, ...) with the (multiply, add) instructions of the
+// packed precision `precision`, followed by the other arguments.
+#define SNRT_AXPY_BY_PACKED_PRECISION(precision, ASM, ...) \
+    switch (precision) {                                   \
+        case FP32:                                         \
+            ASM("vfmul.r.s", "vfadd.s", __VA_ARGS__);      \
+            break;                                         \
+        case FP16:                                         \
+            ASM("vfmul.r.h", "vfadd.h", __VA_ARGS__);      \
+            break;                                         \
+        case FP8:                                          \
+            ASM("vfmul.r.b", "vfadd.b", __VA_ARGS__);      \
+            break;                                         \
+        default:                                           \
+            break;                                         \
     }
 
 /**
  * @brief Run the hardware loops of axpy over the streams.
  * @pre The three streams are set up (snrt_vec_stream_init_2in_1out(x, y, z,
- *      words)) and words > 0.
+ *      words, stride)) and words > 0.
  */
 SNRT_VEC_INLINE void snrt_vv_axpy_loop(precision_t precision, size_t words,
-                                         double scalar) {
+                                       double scalar) {
     if (precision == FP64) {
-        SNRT_AXPY_LOOP_FP64_ASM();
+        SNRT_AXPY_LOOP_FP64_ASM(words, scalar);
         return;
     }
     const size_t groups = words / SNRT_AXPY_UNROLL;
     const size_t rem = words % SNRT_AXPY_UNROLL;
-    if (groups > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_LOOP_GROUPS_ASM);
-    if (rem > 0) SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_LOOP_REST_ASM);
+    if (groups > 0)
+        SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_LOOP_GROUPS_ASM,
+                                      groups, scalar);
+    if (rem > 0)
+        SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_LOOP_REST_ASM, rem,
+                                      scalar);
 }
 
 /**
@@ -1074,12 +1087,12 @@ SNRT_VEC_INLINE void snrt_vv_axpy_loop(precision_t precision, size_t words,
 SNRT_VEC_INLINE void snrt_vv_axpy_word(precision_t precision, const void* in0,
                                        const void* in1, void* out,
                                        double scalar) {
-    double x, y, t, o;
     if (precision == FP64) {
-        SNRT_AXPY_WORD_FP64_ASM();
+        SNRT_AXPY_WORD_FP64_ASM(in0, in1, out, scalar);
         return;
     }
-    SNRT_AXPY_BY_PACKED_PRECISION(SNRT_AXPY_WORD_ASM);
+    SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_WORD_ASM, in0, in1, out,
+                                  scalar);
 }
 
 #undef SNRT_AXPY_LOOP_FP64_ASM

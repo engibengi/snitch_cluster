@@ -117,25 +117,27 @@ SNRT_VEC_INLINE size_t snrt_vec_lanes(precision_t precision) {
 /**
  * @brief A switch on @p precision that expands the macro ASM with the
  *        instruction of that precision: instr_64, instr_32, instr_16 or
- *        instr_8. Nothing for an invalid precision.
+ *        instr_8, followed by the other arguments: ASM(instr, ...). Nothing
+ *        for an invalid precision.
  * @details Used by the operation macros of the vector headers, which hold the
- *          inline assembly of one operation with the instruction as a
- *          parameter. With a constant precision only one case is left.
+ *          inline assembly of one operation with the instruction as their
+ *          first parameter and every variable they use as the others. With a
+ *          constant precision only one case is left.
  */
 #define SNRT_VEC_ASM_BY_PRECISION(precision, ASM, instr_64, instr_32, \
-                                  instr_16, instr_8)                  \
+                                  instr_16, instr_8, ...)             \
     switch (precision) {                                              \
         case FP64:                                                    \
-            ASM(instr_64);                                            \
+            ASM(instr_64, __VA_ARGS__);                               \
             break;                                                    \
         case FP32:                                                    \
-            ASM(instr_32);                                            \
+            ASM(instr_32, __VA_ARGS__);                               \
             break;                                                    \
         case FP16:                                                    \
-            ASM(instr_16);                                            \
+            ASM(instr_16, __VA_ARGS__);                               \
             break;                                                    \
         case FP8:                                                     \
-            ASM(instr_8);                                             \
+            ASM(instr_8, __VA_ARGS__);                                \
             break;                                                    \
         default:                                                      \
             break;                                                    \

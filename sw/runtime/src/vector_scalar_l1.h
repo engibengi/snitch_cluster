@@ -67,33 +67,35 @@ typedef enum {
 
 // Load one scalar element into an FP register, using a load of exactly the
 // element size (the other bits of the register are not used by the .r forms).
-#define SNRT_VS_LOAD_ASM(instruction)                      \
-    asm volatile(instruction " %[r], 0(%[p])\n"            \
-                 : [ r ] "=f"(scalar)                      \
-                 : [ p ] "r"(s)                            \
+#define SNRT_VS_LOAD_ASM(instruction, scalar, s) \
+    asm volatile(instruction " %[r], 0(%[p])\n"  \
+                 : [ r ] "=f"(scalar)            \
+                 : [ p ] "r"(s)                  \
                  : "memory")
 
 // Hardware loop over a stream: ft1 = instruction(ft0, scalar). ft0 streams the
 // source words and ft1 streams the destination words. The .r forms use the low
-// lane of `scalar` for every lane. Expects `words` and `scalar` in the caller.
-#define SNRT_VS_LOOP_ASM(instruction)                      \
-    asm volatile(                                          \
-        "frep.o %[n_frep], 1, 0, 0 \n"                     \
-        instruction " ft1, ft0, %[s] \n"                   \
-        :                                                  \
-        : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar)     \
+// lane of `scalar` for every lane. words > 0.
+#define SNRT_VS_LOOP_ASM(instruction, words, scalar)   \
+    asm volatile(                                      \
+        "frep.o %[n_frep], 1, 0, 0 \n"                 \
+        instruction " ft1, ft0, %[s] \n"               \
+        :                                              \
+        : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar) \
         : "ft0", "ft1", "ft2", "memory")
 
-// One word, without streaming: out = instruction(in, scalar). Expects `in`,
-// `out`, `scalar`, and the temporaries `v` and `o` in the caller.
-#define SNRT_VS_WORD_ASM(instruction)                      \
-    asm volatile(                                          \
-        "fld %[v], 0(%[in]) \n"                            \
-        instruction " %[o], %[v], %[s] \n"                 \
-        "fsd %[o], 0(%[out]) \n"                           \
-        : [ v ] "=&f"(v), [ o ] "=&f"(o)                   \
-        : [ in ] "r"(in), [ out ] "r"(out), [ s ] "f"(scalar) \
-        : "ft0", "ft1", "ft2", "memory")
+// One word, without streaming: out = instruction(in, scalar).
+#define SNRT_VS_WORD_ASM(instruction, in, out, scalar)            \
+    do {                                                          \
+        double v_, o_;                                            \
+        asm volatile(                                             \
+            "fld %[v], 0(%[in]) \n"                               \
+            instruction " %[o], %[v], %[s] \n"                    \
+            "fsd %[o], 0(%[out]) \n"                              \
+            : [ v ] "=&f"(v_), [ o ] "=&f"(o_)                    \
+            : [ in ] "r"(in), [ out ] "r"(out), [ s ] "f"(scalar) \
+            : "ft0", "ft1", "ft2", "memory");                     \
+    } while (0)
 
 /**
  * @brief Check that an operation exists for a precision.
@@ -115,7 +117,7 @@ SNRT_VEC_INLINE bool snrt_vs_supported(snrt_vs_op_t op, precision_t precision) {
 SNRT_VEC_INLINE double snrt_vs_load(const void* s, precision_t precision) {
     double scalar = 0.0;
     SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOAD_ASM, "fld", "flw", "flh",
-                              "flb");
+                              "flb", scalar, s);
     return scalar;
 }
 
@@ -131,35 +133,40 @@ SNRT_VEC_INLINE void snrt_vs_loop(snrt_vs_op_t op, precision_t precision,
     switch (op) {
         case SNRT_VS_ADD:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOOP_ASM, "fadd.d",
-                                      "vfadd.r.s", "vfadd.r.h", "vfadd.r.b");
+                                      "vfadd.r.s", "vfadd.r.h", "vfadd.r.b",
+                                      words, scalar);
             break;
         case SNRT_VS_SUB:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOOP_ASM, "fsub.d",
-                                      "vfsub.r.s", "vfsub.r.h", "vfsub.r.b");
+                                      "vfsub.r.s", "vfsub.r.h", "vfsub.r.b",
+                                      words, scalar);
             break;
         case SNRT_VS_MUL:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOOP_ASM, "fmul.d",
-                                      "vfmul.r.s", "vfmul.r.h", "vfmul.r.b");
+                                      "vfmul.r.s", "vfmul.r.h", "vfmul.r.b",
+                                      words, scalar);
             break;
         case SNRT_VS_MIN:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOOP_ASM, "fmin.d",
-                                      "vfmin.r.s", "vfmin.r.h", "vfmin.r.b");
+                                      "vfmin.r.s", "vfmin.r.h", "vfmin.r.b",
+                                      words, scalar);
             break;
         case SNRT_VS_MAX:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_LOOP_ASM, "fmax.d",
-                                      "vfmax.r.s", "vfmax.r.h", "vfmax.r.b");
+                                      "vfmax.r.s", "vfmax.r.h", "vfmax.r.b",
+                                      words, scalar);
             break;
         case SNRT_VS_DIV:
             // No FP8 here: vfdiv.r.b is not supported (see snrt_vs_supported).
             switch (precision) {
                 case FP64:
-                    SNRT_VS_LOOP_ASM("fdiv.d");
+                    SNRT_VS_LOOP_ASM("fdiv.d", words, scalar);
                     break;
                 case FP32:
-                    SNRT_VS_LOOP_ASM("vfdiv.r.s");
+                    SNRT_VS_LOOP_ASM("vfdiv.r.s", words, scalar);
                     break;
                 case FP16:
-                    SNRT_VS_LOOP_ASM("vfdiv.r.h");
+                    SNRT_VS_LOOP_ASM("vfdiv.r.h", words, scalar);
                     break;
                 default:
                     break;
@@ -175,39 +182,43 @@ SNRT_VEC_INLINE void snrt_vs_loop(snrt_vs_op_t op, precision_t precision,
  */
 SNRT_VEC_INLINE void snrt_vs_word(snrt_vs_op_t op, precision_t precision,
                                   const void* in, void* out, double scalar) {
-    double v, o;
     switch (op) {
         case SNRT_VS_ADD:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_WORD_ASM, "fadd.d",
-                                      "vfadd.r.s", "vfadd.r.h", "vfadd.r.b");
+                                      "vfadd.r.s", "vfadd.r.h", "vfadd.r.b", in,
+                                      out, scalar);
             break;
         case SNRT_VS_SUB:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_WORD_ASM, "fsub.d",
-                                      "vfsub.r.s", "vfsub.r.h", "vfsub.r.b");
+                                      "vfsub.r.s", "vfsub.r.h", "vfsub.r.b", in,
+                                      out, scalar);
             break;
         case SNRT_VS_MUL:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_WORD_ASM, "fmul.d",
-                                      "vfmul.r.s", "vfmul.r.h", "vfmul.r.b");
+                                      "vfmul.r.s", "vfmul.r.h", "vfmul.r.b", in,
+                                      out, scalar);
             break;
         case SNRT_VS_MIN:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_WORD_ASM, "fmin.d",
-                                      "vfmin.r.s", "vfmin.r.h", "vfmin.r.b");
+                                      "vfmin.r.s", "vfmin.r.h", "vfmin.r.b", in,
+                                      out, scalar);
             break;
         case SNRT_VS_MAX:
             SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_VS_WORD_ASM, "fmax.d",
-                                      "vfmax.r.s", "vfmax.r.h", "vfmax.r.b");
+                                      "vfmax.r.s", "vfmax.r.h", "vfmax.r.b", in,
+                                      out, scalar);
             break;
         case SNRT_VS_DIV:
             // No FP8 here: vfdiv.r.b is not supported (see snrt_vs_supported).
             switch (precision) {
                 case FP64:
-                    SNRT_VS_WORD_ASM("fdiv.d");
+                    SNRT_VS_WORD_ASM("fdiv.d", in, out, scalar);
                     break;
                 case FP32:
-                    SNRT_VS_WORD_ASM("vfdiv.r.s");
+                    SNRT_VS_WORD_ASM("vfdiv.r.s", in, out, scalar);
                     break;
                 case FP16:
-                    SNRT_VS_WORD_ASM("vfdiv.r.h");
+                    SNRT_VS_WORD_ASM("vfdiv.r.h", in, out, scalar);
                     break;
                 default:
                     break;

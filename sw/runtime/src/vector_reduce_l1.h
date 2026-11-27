@@ -96,77 +96,79 @@ SNRT_VEC_INLINE precision_t snrt_vec_dot_result_precision(precision_t precision,
 }
 
 // Four independent accumulators, a0 ... a3, one per hardware-loop instruction.
-// Expects `groups`, a0 ... a3 in the caller.
-#define SNRT_DOT_LOOP_GROUPS_ASM(instruction)                               \
-    asm volatile(                                                           \
-        "frep.o %[n_frep], 4, 0, 0 \n"                                      \
-        instruction " %[a0], ft0, ft1 \n"                                   \
-        instruction " %[a1], ft0, ft1 \n"                                   \
-        instruction " %[a2], ft0, ft1 \n"                                   \
-        instruction " %[a3], ft0, ft1 \n"                                   \
+// groups > 0.
+#define SNRT_DOT_LOOP_GROUPS_ASM(instruction, groups, a0, a1, a2, a3)        \
+    asm volatile(                                                            \
+        "frep.o %[n_frep], 4, 0, 0 \n"                                       \
+        instruction " %[a0], ft0, ft1 \n"                                    \
+        instruction " %[a1], ft0, ft1 \n"                                    \
+        instruction " %[a2], ft0, ft1 \n"                                    \
+        instruction " %[a3], ft0, ft1 \n"                                    \
         : [ a0 ] "+f"(a0), [ a1 ] "+f"(a1), [ a2 ] "+f"(a2), [ a3 ] "+f"(a3) \
-        : [ n_frep ] "r"(groups - 1)                                        \
+        : [ n_frep ] "r"(groups - 1)                                         \
         : "ft0", "ft1", "ft2", "memory")
 
 // The words that do not fill a group of four, one per iteration, into a0.
-// Expects `rem`, a0 in the caller.
-#define SNRT_DOT_LOOP_REST_ASM(instruction)                                 \
-    asm volatile(                                                           \
-        "frep.o %[n_frep], 1, 0, 0 \n"                                      \
-        instruction " %[a0], ft0, ft1 \n"                                   \
-        : [ a0 ] "+f"(a0)                                                   \
-        : [ n_frep ] "r"(rem - 1)                                           \
+// rem > 0.
+#define SNRT_DOT_LOOP_REST_ASM(instruction, rem, a0) \
+    asm volatile(                                    \
+        "frep.o %[n_frep], 1, 0, 0 \n"               \
+        instruction " %[a0], ft0, ft1 \n"            \
+        : [ a0 ] "+f"(a0)                            \
+        : [ n_frep ] "r"(rem - 1)                    \
         : "ft0", "ft1", "ft2", "memory")
 
-// One word, without streaming: a0 = instruction(x, y, a0). Expects `in0`,
-// `in1`, a0 and the temporaries `x`, `y` in the caller.
-#define SNRT_DOT_WORD_ASM(instruction)                                      \
-    asm volatile(                                                           \
-        "fld %[x], 0(%[in0]) \n"                                            \
-        "fld %[y], 0(%[in1]) \n"                                            \
-        instruction " %[a0], %[x], %[y] \n"                                 \
-        : [ a0 ] "+f"(a0), [ x ] "=&f"(x), [ y ] "=&f"(y)                   \
-        : [ in0 ] "r"(in0), [ in1 ] "r"(in1)                                \
-        : "memory")
+// One word, without streaming: a0 = instruction(*in0, *in1, a0).
+#define SNRT_DOT_WORD_ASM(instruction, in0, in1, a0)            \
+    do {                                                        \
+        double x_, y_;                                          \
+        asm volatile(                                           \
+            "fld %[x], 0(%[in0]) \n"                            \
+            "fld %[y], 0(%[in1]) \n"                            \
+            instruction " %[a0], %[x], %[y] \n"                 \
+            : [ a0 ] "+f"(a0), [ x ] "=&f"(x_), [ y ] "=&f"(y_) \
+            : [ in0 ] "r"(in0), [ in1 ] "r"(in1)                \
+            : "memory");                                        \
+    } while (0)
 
 // FP64: the fused multiply-add accumulates into its fourth operand.
-#define SNRT_DOT_LOOP_GROUPS_FP64_ASM()                                     \
-    asm volatile(                                                           \
-        "frep.o %[n_frep], 4, 0, 0 \n"                                      \
-        "fmadd.d %[a0], ft0, ft1, %[a0] \n"                                 \
-        "fmadd.d %[a1], ft0, ft1, %[a1] \n"                                 \
-        "fmadd.d %[a2], ft0, ft1, %[a2] \n"                                 \
-        "fmadd.d %[a3], ft0, ft1, %[a3] \n"                                 \
+#define SNRT_DOT_LOOP_GROUPS_FP64_ASM(groups, a0, a1, a2, a3)                \
+    asm volatile(                                                            \
+        "frep.o %[n_frep], 4, 0, 0 \n"                                       \
+        "fmadd.d %[a0], ft0, ft1, %[a0] \n"                                  \
+        "fmadd.d %[a1], ft0, ft1, %[a1] \n"                                  \
+        "fmadd.d %[a2], ft0, ft1, %[a2] \n"                                  \
+        "fmadd.d %[a3], ft0, ft1, %[a3] \n"                                  \
         : [ a0 ] "+f"(a0), [ a1 ] "+f"(a1), [ a2 ] "+f"(a2), [ a3 ] "+f"(a3) \
-        : [ n_frep ] "r"(groups - 1)                                        \
+        : [ n_frep ] "r"(groups - 1)                                         \
         : "ft0", "ft1", "ft2", "memory")
 
-#define SNRT_DOT_LOOP_REST_FP64_ASM()                                       \
-    asm volatile(                                                           \
-        "frep.o %[n_frep], 1, 0, 0 \n"                                      \
-        "fmadd.d %[a0], ft0, ft1, %[a0] \n"                                 \
-        : [ a0 ] "+f"(a0)                                                   \
-        : [ n_frep ] "r"(rem - 1)                                           \
+#define SNRT_DOT_LOOP_REST_FP64_ASM(rem, a0) \
+    asm volatile(                            \
+        "frep.o %[n_frep], 1, 0, 0 \n"       \
+        "fmadd.d %[a0], ft0, ft1, %[a0] \n"  \
+        : [ a0 ] "+f"(a0)                    \
+        : [ n_frep ] "r"(rem - 1)            \
         : "ft0", "ft1", "ft2", "memory")
 
 // dst = dst + src (the accumulators are combined in the accumulator format).
-#define SNRT_DOT_ADD_ASM(instruction)                                       \
-    asm volatile(instruction " %[d], %[d], %[s] \n"                         \
-                 : [ d ] "+f"(dst)                                          \
+#define SNRT_DOT_ADD_ASM(instruction, dst, src)     \
+    asm volatile(instruction " %[d], %[d], %[s] \n" \
+                 : [ d ] "+f"(dst)                  \
                  : [ s ] "f"(src))
 
 // d = instruction(d, s): the reductions of the lanes of a word (vfsum,
 // vfsumex), where d is a zeroed accumulator.
-#define SNRT_DOT_LANES_ASM(instruction)                                     \
-    asm volatile(instruction " %[d], %[s] \n"                               \
-                 : [ d ] "+f"(d)                                            \
+#define SNRT_DOT_LANES_ASM(instruction, d, s) \
+    asm volatile(instruction " %[d], %[s] \n" \
+                 : [ d ] "+f"(d)              \
                  : [ s ] "f"(s))
 
 // Store the low element of a register, with a store of exactly its size.
-#define SNRT_DOT_STORE_ASM(instruction)                                     \
-    asm volatile(instruction " %[v], 0(%[p]) \n"                            \
-                 :                                                          \
-                 : [ v ] "f"(value), [ p ] "r"(result)                      \
+#define SNRT_DOT_STORE_ASM(instruction, value, result) \
+    asm volatile(instruction " %[v], 0(%[p]) \n"       \
+                 :                                     \
+                 : [ v ] "f"(value), [ p ] "r"(result) \
                  : "memory")
 
 /**
@@ -178,16 +180,16 @@ SNRT_VEC_INLINE void snrt_dot_add(precision_t acc_precision, double* dst_p,
     double dst = *dst_p;
     switch (acc_precision) {
         case FP64:
-            SNRT_DOT_ADD_ASM("fadd.d");
+            SNRT_DOT_ADD_ASM("fadd.d", dst, src);
             break;
         case FP32:
-            SNRT_DOT_ADD_ASM("vfadd.s");
+            SNRT_DOT_ADD_ASM("vfadd.s", dst, src);
             break;
         case FP16:
-            SNRT_DOT_ADD_ASM("vfadd.h");
+            SNRT_DOT_ADD_ASM("vfadd.h", dst, src);
             break;
         case FP8:
-            SNRT_DOT_ADD_ASM("vfadd.b");
+            SNRT_DOT_ADD_ASM("vfadd.b", dst, src);
             break;
         default:
             break;
@@ -204,16 +206,16 @@ SNRT_VEC_INLINE void snrt_dot_store(precision_t precision, void* result,
                                   double value) {
     switch (precision) {
         case FP64:
-            SNRT_DOT_STORE_ASM("fsd");
+            SNRT_DOT_STORE_ASM("fsd", value, result);
             break;
         case FP32:
-            SNRT_DOT_STORE_ASM("fsw");
+            SNRT_DOT_STORE_ASM("fsw", value, result);
             break;
         case FP16:
-            SNRT_DOT_STORE_ASM("fsh");
+            SNRT_DOT_STORE_ASM("fsh", value, result);
             break;
         case FP8:
-            SNRT_DOT_STORE_ASM("fsb");
+            SNRT_DOT_STORE_ASM("fsb", value, result);
             break;
         default:
             break;
@@ -233,30 +235,31 @@ SNRT_VEC_INLINE double snrt_dot_lanes(precision_t precision, snrt_acc_t acc,
     double d = 0.0, s = a0;
     if (precision == FP64) return a0;
     if (acc == SNRT_ACC_WIDE && precision == FP8) {
-        SNRT_DOT_LANES_ASM("vfsumex.s.h");  // 4 FP16 lanes -> 2 FP32 lanes
+        SNRT_DOT_LANES_ASM("vfsumex.s.h", d,
+                           s);  // 4 FP16 lanes -> 2 FP32 lanes
         s = d;
         d = 0.0;
-        SNRT_DOT_LANES_ASM("vfsum.s");
+        SNRT_DOT_LANES_ASM("vfsum.s", d, s);
         return d;
     }
     switch (acc == SNRT_ACC_WIDE ? FP32 : precision) {
         case FP32:  // 2 lanes
-            SNRT_DOT_LANES_ASM("vfsum.s");
+            SNRT_DOT_LANES_ASM("vfsum.s", d, s);
             break;
         case FP16:  // 4 lanes
-            SNRT_DOT_LANES_ASM("vfsum.h");
+            SNRT_DOT_LANES_ASM("vfsum.h", d, s);
             s = d;
             d = 0.0;
-            SNRT_DOT_LANES_ASM("vfsum.h");
+            SNRT_DOT_LANES_ASM("vfsum.h", d, s);
             break;
         case FP8:  // 8 lanes
-            SNRT_DOT_LANES_ASM("vfsum.b");
+            SNRT_DOT_LANES_ASM("vfsum.b", d, s);
             s = d;
             d = 0.0;
-            SNRT_DOT_LANES_ASM("vfsum.b");
+            SNRT_DOT_LANES_ASM("vfsum.b", d, s);
             s = d;
             d = 0.0;
-            SNRT_DOT_LANES_ASM("vfsum.b");
+            SNRT_DOT_LANES_ASM("vfsum.b", d, s);
             break;
         default:
             break;
@@ -275,28 +278,28 @@ SNRT_VEC_INLINE void snrt_dot_loop(precision_t precision, snrt_acc_t acc,
     const size_t groups = words / 4;
     const size_t rem = words % 4;
     if (precision == FP64) {
-        if (groups > 0) SNRT_DOT_LOOP_GROUPS_FP64_ASM();
-        if (rem > 0) SNRT_DOT_LOOP_REST_FP64_ASM();
+        if (groups > 0) SNRT_DOT_LOOP_GROUPS_FP64_ASM(groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_FP64_ASM(rem, a0);
     } else if (acc == SNRT_ACC_WIDE && precision == FP16) {
         if (groups > 0)
-            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.s.h");
-        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.s.h");
+            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.s.h", groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.s.h", rem, a0);
     } else if (acc == SNRT_ACC_WIDE && precision == FP8) {
         if (groups > 0)
-            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.h.b");
-        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.h.b");
+            SNRT_DOT_LOOP_GROUPS_ASM("vfdotpex.h.b", groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfdotpex.h.b", rem, a0);
     } else if (precision == FP32) {
         if (groups > 0)
-            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.s");
-        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.s");
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.s", groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.s", rem, a0);
     } else if (precision == FP16) {
         if (groups > 0)
-            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.h");
-        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.h");
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.h", groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.h", rem, a0);
     } else {
         if (groups > 0)
-            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.b");
-        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.b");
+            SNRT_DOT_LOOP_GROUPS_ASM("vfmac.b", groups, a0, a1, a2, a3);
+        if (rem > 0) SNRT_DOT_LOOP_REST_ASM("vfmac.b", rem, a0);
     }
     *a0_p = a0;
     *a1_p = a1;
@@ -310,17 +313,17 @@ SNRT_VEC_INLINE void snrt_dot_loop(precision_t precision, snrt_acc_t acc,
 SNRT_VEC_INLINE void snrt_dot_word(precision_t precision, snrt_acc_t acc,
                                  const void* in0, const void* in1,
                                  double* a0_p) {
-    double a0 = *a0_p, x, y;
+    double a0 = *a0_p;
     if (acc == SNRT_ACC_WIDE && precision == FP16) {
-        SNRT_DOT_WORD_ASM("vfdotpex.s.h");
+        SNRT_DOT_WORD_ASM("vfdotpex.s.h", in0, in1, a0);
     } else if (acc == SNRT_ACC_WIDE && precision == FP8) {
-        SNRT_DOT_WORD_ASM("vfdotpex.h.b");
+        SNRT_DOT_WORD_ASM("vfdotpex.h.b", in0, in1, a0);
     } else if (precision == FP32) {
-        SNRT_DOT_WORD_ASM("vfmac.s");
+        SNRT_DOT_WORD_ASM("vfmac.s", in0, in1, a0);
     } else if (precision == FP16) {
-        SNRT_DOT_WORD_ASM("vfmac.h");
+        SNRT_DOT_WORD_ASM("vfmac.h", in0, in1, a0);
     } else if (precision == FP8) {
-        SNRT_DOT_WORD_ASM("vfmac.b");
+        SNRT_DOT_WORD_ASM("vfmac.b", in0, in1, a0);
     }
     *a0_p = a0;
 }
@@ -330,6 +333,9 @@ SNRT_VEC_INLINE void snrt_dot_word(precision_t precision, snrt_acc_t acc,
 #undef SNRT_DOT_WORD_ASM
 #undef SNRT_DOT_LOOP_GROUPS_FP64_ASM
 #undef SNRT_DOT_LOOP_REST_FP64_ASM
+#undef SNRT_DOT_ADD_ASM
+#undef SNRT_DOT_LANES_ASM
+#undef SNRT_DOT_STORE_ASM
 
 //==============================================================================
 // Public functions
