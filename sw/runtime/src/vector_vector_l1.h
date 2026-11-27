@@ -27,10 +27,10 @@
  *          caller that receives one). The functions are always inlined, so
  *          the code folds to the instructions of that precision. A precision
  *          known only at run time (read from memory) works, but then the
- *          code of every precision is inlined at the call: larger and slower
- *          (measured 20 to 100 cycles more per call). A caller with a
- *          run-time precision switches on it once, at the top of its kernel,
- *          and calls a version of the kernel with a constant precision.
+ *          code of every precision is inlined at the call: larger and slower.
+ *          A caller with a run-time precision switches on it once, at the top
+ *          of its kernel, and calls a version of the kernel with a constant
+ *          precision.
  *
  *          The code has the same two parts as vector_scalar_l1.h: an
  *          implementation shared by all the operations, which differ only in
@@ -44,20 +44,15 @@
  *          64-bit word. The eight-core functions (_l1 and _padded_l1) run the
  *          streams of the cores in lockstep, and streams that hit the same
  *          bank in the same cycle make one core wait. The cost depends only on
- *          the distances between the buffers in words, modulo 32. Measured on
- *          the eight-core vector-vector add (FP64, 2048 and 1000 words) over
- *          all the 1024 combinations of b - a and c - a (a, b: the inputs,
- *          c: the output), and on FP64 axpy over 64 of them: with b - a = 16
- *          (mod 32) there is no extra cost for any c, including c == a and
- *          c == b (in
- *          place); 17 and 19 were also clean. Other values of b - a cost up to
- *          57 % (166 cycles at 2048 words, 79 at 1000) for some c: 22 % of the
- *          combinations cost more than 3 cycles. So: put b 16 words (mod 32)
- *          after a, and c anywhere. FP32, FP16 and FP8 axpy (two instructions
- *          per word, the FPU is the limit) and the vector-scalar functions
- *          (two streams) showed no dependence on the layout. The one-core
- *          functions were not measured. See paper_notes/BANK_CONFLICTS.md,
- *          section 8.
+ *          the distances between the buffers in words, modulo 32. Measured
+ *          (a, b: the inputs, c: the output): with b - a = 16 (mod 32) there
+ *          is no extra cost for any c, in place (c == a or c == b) included;
+ *          other distances cost a lot for some c. So: put b 16 words
+ *          (mod 32) after a, and c anywhere. FP32, FP16 and FP8 axpy (two
+ *          instructions per word, the FPU is the limit) and the vector-scalar
+ *          functions (two streams) showed no dependence on the layout. The
+ *          one-core functions were not measured. See
+ *          paper_notes/BANK_CONFLICTS.md, section 8.
  */
 
 #pragma once
@@ -389,8 +384,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_add_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_core_l1(const void* a, const void* b,
@@ -418,11 +412,11 @@ SNRT_VEC_INLINE bool snrt_vv_add_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_add_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_add_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_add_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -487,8 +481,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_sub_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_core_l1(const void* a, const void* b,
@@ -516,11 +509,11 @@ SNRT_VEC_INLINE bool snrt_vv_sub_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_sub_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_sub_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_sub_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -585,8 +578,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_mul_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_core_l1(const void* a, const void* b,
@@ -614,11 +606,11 @@ SNRT_VEC_INLINE bool snrt_vv_mul_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_mul_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_mul_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_mul_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -690,8 +682,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_div_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_core_l1(const void* a, const void* b,
@@ -719,11 +710,11 @@ SNRT_VEC_INLINE bool snrt_vv_div_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_div_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_div_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_div_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -790,8 +781,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_min_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_core_l1(const void* a, const void* b,
@@ -819,11 +809,11 @@ SNRT_VEC_INLINE bool snrt_vv_min_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_min_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_min_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_min_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -891,8 +881,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_l1(const void* a, const void* b, void* c,
  * @details n is a number of WORDS. If the vectors have a partial last word,
  *          the caller has made room for all of it: the elements after the
  *          vector's last one are read, and written to c, like the others (the
- *          result of them is meaningless). No tail code runs, which saves 16 to
- *          95 cycles per call when there is a partial word.
+ *          result of them is meaningless). No tail code runs.
  * @pre As snrt_vv_max_core_l1(), with a, b and c covering n words.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_core_l1(const void* a, const void* b,
@@ -920,11 +909,11 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_l1(const void* a, const void* b,
  * @brief snrt_vv_max_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments, like
  *          snrt_vv_max_l1(). A vector shorter than the threshold of
- *          snrt_vec_min_words_multicore() (about 13 to 16 words for this
- *          operation; the partial last word counts as a word) is done by core 0
- *          alone and the other cores return at once; a longer one is split
- *          among the eight cores in turns. The threshold is where eight cores
- *          start to be faster than one (measured).
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
+ *          word) is done by core 0 alone and the other cores return at once;
+ *          a longer one is split among the eight cores in turns. The
+ *          threshold is measured: the length where eight cores start to be
+ *          faster than one.
  * @pre As snrt_vv_max_l1(). There is no barrier inside: before using
  *      the result on another core, synchronize.
  */
@@ -1254,8 +1243,8 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_padded_l1(const void* alpha, const void* x,
 /**
  * @brief snrt_vv_axpy_l1() with the number of cores chosen by the length.
  * @details Every compute core calls it, with the same arguments. A vector
- *          shorter than the threshold of snrt_vec_min_words_multicore() (13 to
- *          15 words in FP64, 9 to 13 packed; the partial last word counts as a
+ *          shorter than the measured threshold of
+ *          snrt_vec_min_words_multicore() (the partial last word counts as a
  *          word) is done by core 0 alone and the other cores return at once;
  *          a longer one is split among the eight cores in turns.
  * @pre As snrt_vv_axpy_l1(). No barrier inside.

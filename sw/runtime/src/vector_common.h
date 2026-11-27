@@ -94,7 +94,7 @@ SNRT_VEC_INLINE bool snrt_vec_is_valid_precision(precision_t precision) {
  * @brief Base-2 logarithm of snrt_vec_lanes(): FP64 = 0, FP32 = 1, FP16 = 2,
  *        FP8 = 3.
  * @details Comparisons, no table: constant data is linked into L3, and a load
- *          from it stalls about ten cycles. Folds to a constant when the
+ *          from it stalls. Folds to a constant when the
  *          precision is known at compile time.
  * @pre The precision is valid (see snrt_vec_is_valid_precision()).
  */
@@ -442,9 +442,9 @@ SNRT_VEC_INLINE void snrt_vec_tail_store(void* dst, const uint64_t* word,
  *          for the stream, and the partial word, if any, is read back from its
  *          temporary word by integer loads, which the core holds until the FP
  *          store to that address has retired (its consistency address queue,
- *          `caq` in snitch.sv). A second fence cost 4 to 5 cycles per call.
- *          Without FREP the words are stored by fsd, which nothing waits for:
- *          a real fence.
+ *          `caq` in snitch.sv), so a second fence is not needed. Without
+ *          FREP the words are stored by fsd, which nothing waits for: a real
+ *          fence.
  */
 SNRT_VEC_INLINE void snrt_vec_final_fence() {
 #ifndef SNRT_SUPPORTS_FREP

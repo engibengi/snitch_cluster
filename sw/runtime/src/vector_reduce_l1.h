@@ -676,11 +676,10 @@ SNRT_VEC_INLINE bool snrt_vec_dot_l1(const void* a, const void* b, void* result,
 /**
  * @brief snrt_vec_dot_cores_l1() for vectors of a whole number of 64-bit
  *        words, with the length given in WORDS (n_elements = words * lanes).
- * @details There is no partial word, so no code for it: about 5 to 25 cycles
- *          less per call on one core (none for FP64) and 6 to 9 on eight, and
- *          a smaller function. The caller pads the vectors (zero in at least
- *          one of them) when the length is not a whole number of words: the
- *          function never pads at run time.
+ * @details There is no partial word, so no code for it: faster and smaller
+ *          than snrt_vec_dot_cores_l1(). The caller pads the vectors (zero in
+ *          at least one of them) when the length is not a whole number of
+ *          words: the function never pads at run time.
  */
 SNRT_VEC_INLINE bool snrt_vec_dot_padded_cores_l1(
     const void* a, const void* b, void* result, void* scratch, size_t words,
