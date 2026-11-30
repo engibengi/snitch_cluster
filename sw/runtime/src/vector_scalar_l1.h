@@ -204,6 +204,24 @@ SNRT_VEC_INLINE void snrt_vs_word(snrt_vs_op_t op, precision_t precision,
 }
 
 /**
+ * @brief @p op on @p words words, @p stride_bytes apart: streamed with FREP,
+ *        word by word without.
+ */
+SNRT_VEC_INLINE void snrt_vs_words(snrt_vs_op_t op, precision_t precision,
+                                   const void* a, void* c, size_t words,
+                                   size_t stride_bytes, double scalar) {
+#ifdef SNRT_SUPPORTS_FREP
+    snrt_vec_stream_init_1in_1out(a, c, words, stride_bytes);
+    snrt_vs_loop(op, precision, words, scalar);
+    snrt_vec_stream_deinit();
+#else
+    for (size_t i = 0; i < words; ++i)
+        snrt_vs_word(op, precision, (const uint8_t*)a + i * stride_bytes,
+                     (uint8_t*)c + i * stride_bytes, scalar);
+#endif
+}
+
+/**
  * @brief Implementation of every function of this file, for core @p core of
  *        2^@p cores_log2 (one core alone: 0, 0).
  * @details Split and partial word as in snrt_vv_impl(), with one input stream.
@@ -220,8 +238,20 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
     const size_t words = padded ? n : n >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
     const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
-    const bool tail_here =
-        tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
+    const size_t offset = core * sizeof(uint64_t);
+    const size_t stride = sizeof(uint64_t) << cores_log2;
+
+    // No partial word: as in snrt_vv_impl().
+    if (tail == 0) {
+        if (count == 0) return true;
+        snrt_vs_words(op, precision, (const uint8_t*)a + offset,
+                      (uint8_t*)c + offset, count, stride,
+                      snrt_vs_load(s, precision));
+        snrt_vec_final_fence();
+        return true;
+    }
+
+    const bool tail_here = snrt_vec_tail_owner(words, cores_log2) == core;
     if (count == 0 && !tail_here) return true;
 
     const double scalar = snrt_vs_load(s, precision);
@@ -233,20 +263,9 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
         snrt_vs_word(op, precision, (const uint8_t*)a + tail_offset, &out,
                      scalar);
 
-    if (count > 0) {
-        const size_t offset = core * sizeof(uint64_t);
-        const size_t stride = sizeof(uint64_t) << cores_log2;
-#ifdef SNRT_SUPPORTS_FREP
-        snrt_vec_stream_init_1in_1out((const uint8_t*)a + offset,
-                                      (uint8_t*)c + offset, count, stride);
-        snrt_vs_loop(op, precision, count, scalar);
-        snrt_vec_stream_deinit();
-#else
-        for (size_t i = 0; i < count; ++i)
-            snrt_vs_word(op, precision, (const uint8_t*)a + offset + i * stride,
-                         (uint8_t*)c + offset + i * stride, scalar);
-#endif
-    }
+    if (count > 0)
+        snrt_vs_words(op, precision, (const uint8_t*)a + offset,
+                      (uint8_t*)c + offset, count, stride, scalar);
 
     if (tail_here)
         snrt_vec_tail_store((uint8_t*)c + tail_offset, &out,
@@ -256,18 +275,33 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
 }
 
 /**
+ * @brief As snrt_vv_auto_run(), for snrt_vs_impl().
+ */
+SNRT_VEC_INLINE bool snrt_vs_auto_run(snrt_vs_op_t op, const void* a,
+                                      const void* s, void* c, size_t n,
+                                      precision_t precision, bool multi,
+                                      bool padded) {
+    const size_t core = snrt_vec_core_idx();
+    if (multi)
+        return snrt_vs_impl(op, a, s, c, n, precision, core,
+                            SNRT_VEC_COMPUTE_CORES_LOG2, padded);
+    if (core != 0) return snrt_vs_supported(op, precision);
+    return snrt_vs_impl(op, a, s, c, n, precision, 0, 0, padded);
+}
+
+/**
  * @brief Implementation of the _auto functions, as snrt_vv_auto_impl().
  */
 SNRT_VEC_INLINE bool snrt_vs_auto_impl(snrt_vs_op_t op,
                                        snrt_vec_cost_class_t cls, const void* a,
                                        const void* s, void* c, size_t n,
                                        precision_t precision, bool padded) {
-    const size_t core = snrt_vec_core_idx();
-    if (snrt_vec_use_multicore(cls, n, precision, padded))
-        return snrt_vs_impl(op, a, s, c, n, precision, core,
-                            SNRT_VEC_COMPUTE_CORES_LOG2, padded);
-    if (core != 0) return snrt_vs_supported(op, precision);
-    return snrt_vs_impl(op, a, s, c, n, precision, 0, 0, padded);
+    const bool multi = snrt_vec_use_multicore(cls, n, precision, padded);
+    const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
+    if (padded || (n & (((size_t)1 << lanes_log2) - 1)) == 0)
+        return snrt_vs_auto_run(op, a, s, c, padded ? n : n >> lanes_log2,
+                                precision, multi, true);
+    return snrt_vs_auto_run(op, a, s, c, n, precision, multi, false);
 }
 
 #undef SNRT_VS_LOAD_ASM

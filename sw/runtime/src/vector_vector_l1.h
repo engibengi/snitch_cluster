@@ -231,21 +231,32 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
 
     // Words core, core + cores, ... below `words`.
     const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
+    const size_t offset = core * sizeof(uint64_t);
+    const size_t stride = sizeof(uint64_t) << cores_log2;
+
+    // No partial word: one test, then the code of the padded functions, which
+    // needs no temporary on the stack.
+    if (tail == 0) {
+        if (count > 0)
+            snrt_vv_words(op, precision, (const uint8_t*)a + offset,
+                          (const uint8_t*)b + offset, (uint8_t*)c + offset,
+                          count, stride);
+        snrt_vec_final_fence();
+        return true;
+    }
+
     // The partial word first (see above); it is stored after the stream.
-    const bool tail_here =
-        tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
+    const bool tail_here = snrt_vec_tail_owner(words, cores_log2) == core;
     const size_t tail_offset = words * sizeof(uint64_t);
     uint64_t out;
     if (tail_here)
         snrt_vv_word(op, precision, (const uint8_t*)a + tail_offset,
                      (const uint8_t*)b + tail_offset, &out);
 
-    if (count > 0) {
-        const size_t offset = core * sizeof(uint64_t);
+    if (count > 0)
         snrt_vv_words(op, precision, (const uint8_t*)a + offset,
                       (const uint8_t*)b + offset, (uint8_t*)c + offset, count,
-                      sizeof(uint64_t) << cores_log2);
-    }
+                      stride);
 
     if (tail_here)
         snrt_vec_tail_store((uint8_t*)c + tail_offset, &out,
@@ -255,19 +266,39 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
 }
 
 /**
+ * @brief Run snrt_vv_impl() on eight cores if @p multi, else on core 0 alone,
+ *        with a constant core count, so that it folds.
+ */
+SNRT_VEC_INLINE bool snrt_vv_auto_run(snrt_vv_op_t op, const void* a,
+                                      const void* b, void* c, size_t n,
+                                      precision_t precision, bool multi,
+                                      bool padded) {
+    const size_t core = snrt_vec_core_idx();
+    if (multi)
+        return snrt_vv_impl(op, a, b, c, n, precision, core,
+                            SNRT_VEC_COMPUTE_CORES_LOG2, padded);
+    if (core != 0) return snrt_vv_supported(op, precision);
+    return snrt_vv_impl(op, a, b, c, n, precision, 0, 0, padded);
+}
+
+/**
  * @brief Implementation of the _auto functions: picks one core or eight, then
- *        runs snrt_vv_impl() with a constant core count, so that it folds.
+ *        snrt_vv_auto_run().
+ * @details The partial word is tested first: without one, the padded code
+ *          runs (n in words), so a whole-word call takes one branch before
+ *          the folded code. The choice of cores is the one of the general
+ *          function.
  */
 SNRT_VEC_INLINE bool snrt_vv_auto_impl(snrt_vv_op_t op,
                                        snrt_vec_cost_class_t cls, const void* a,
                                        const void* b, void* c, size_t n,
                                        precision_t precision, bool padded) {
-    const size_t core = snrt_vec_core_idx();
-    if (snrt_vec_use_multicore(cls, n, precision, padded))
-        return snrt_vv_impl(op, a, b, c, n, precision, core,
-                            SNRT_VEC_COMPUTE_CORES_LOG2, padded);
-    if (core != 0) return snrt_vv_supported(op, precision);
-    return snrt_vv_impl(op, a, b, c, n, precision, 0, 0, padded);
+    const bool multi = snrt_vec_use_multicore(cls, n, precision, padded);
+    const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
+    if (padded || (n & (((size_t)1 << lanes_log2) - 1)) == 0)
+        return snrt_vv_auto_run(op, a, b, c, padded ? n : n >> lanes_log2,
+                                precision, multi, true);
+    return snrt_vv_auto_run(op, a, b, c, n, precision, multi, false);
 }
 
 #undef SNRT_VV_LOOP_ASM
@@ -820,6 +851,25 @@ SNRT_VEC_INLINE void snrt_vv_axpy_word(precision_t precision, const void* in0,
                                   scalar);
 }
 
+/**
+ * @brief axpy on @p words words, @p stride_bytes apart: streamed with FREP,
+ *        word by word without.
+ */
+SNRT_VEC_INLINE void snrt_vv_axpy_words(precision_t precision, const void* x,
+                                        const void* y, void* z, size_t words,
+                                        size_t stride_bytes, double scalar) {
+#ifdef SNRT_SUPPORTS_FREP
+    snrt_vec_stream_init_2in_1out(x, y, z, words, stride_bytes);
+    snrt_vv_axpy_loop(precision, words, scalar);
+    snrt_vec_stream_deinit();
+#else
+    for (size_t i = 0; i < words; ++i)
+        snrt_vv_axpy_word(precision, (const uint8_t*)x + i * stride_bytes,
+                          (const uint8_t*)y + i * stride_bytes,
+                          (uint8_t*)z + i * stride_bytes, scalar);
+#endif
+}
+
 #undef SNRT_AXPY_LOOP_FP64_ASM
 #undef SNRT_AXPY_LOOP_GROUPS_ASM
 #undef SNRT_AXPY_LOOP_REST_ASM
@@ -841,9 +891,20 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
     const size_t words = padded ? n : n >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
     const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
+    const size_t offset = core * sizeof(uint64_t);
+    const size_t stride = sizeof(uint64_t) << cores_log2;
 
-    const bool tail_here =
-        tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core;
+    // No partial word: as in snrt_vv_impl().
+    if (tail == 0) {
+        if (count == 0) return true;
+        snrt_vv_axpy_words(precision, (const uint8_t*)x + offset,
+                           (const uint8_t*)y + offset, (uint8_t*)z + offset,
+                           count, stride, snrt_vs_load(alpha, precision));
+        snrt_vec_final_fence();
+        return true;
+    }
+
+    const bool tail_here = snrt_vec_tail_owner(words, cores_log2) == core;
     if (count == 0 && !tail_here) return true;
 
     const double scalar = snrt_vs_load(alpha, precision);
@@ -855,23 +916,10 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
         snrt_vv_axpy_word(precision, (const uint8_t*)x + tail_offset,
                           (const uint8_t*)y + tail_offset, &out, scalar);
 
-    if (count > 0) {
-        const size_t offset = core * sizeof(uint64_t);
-        const size_t stride = sizeof(uint64_t) << cores_log2;
-#ifdef SNRT_SUPPORTS_FREP
-        snrt_vec_stream_init_2in_1out((const uint8_t*)x + offset,
-                                      (const uint8_t*)y + offset,
-                                      (uint8_t*)z + offset, count, stride);
-        snrt_vv_axpy_loop(precision, count, scalar);
-        snrt_vec_stream_deinit();
-#else
-        for (size_t i = 0; i < count; ++i)
-            snrt_vv_axpy_word(precision,
-                              (const uint8_t*)x + offset + i * stride,
-                              (const uint8_t*)y + offset + i * stride,
-                              (uint8_t*)z + offset + i * stride, scalar);
-#endif
-    }
+    if (count > 0)
+        snrt_vv_axpy_words(precision, (const uint8_t*)x + offset,
+                           (const uint8_t*)y + offset, (uint8_t*)z + offset,
+                           count, stride, scalar);
 
     if (tail_here)
         snrt_vec_tail_store((uint8_t*)z + tail_offset, &out,
@@ -881,18 +929,35 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
 }
 
 /**
+ * @brief As snrt_vv_auto_run(), for snrt_vv_axpy_impl().
+ */
+SNRT_VEC_INLINE bool snrt_vv_axpy_auto_run(const void* alpha, const void* x,
+                                           const void* y, void* z, size_t n,
+                                           precision_t precision, bool multi,
+                                           bool padded) {
+    const size_t core = snrt_vec_core_idx();
+    if (multi)
+        return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, core,
+                                 SNRT_VEC_COMPUTE_CORES_LOG2, padded);
+    if (core != 0) return snrt_vec_is_valid_precision(precision);
+    return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, 0, 0, padded);
+}
+
+/**
  * @brief Implementation of the axpy _auto functions, as snrt_vv_auto_impl().
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_auto_impl(const void* alpha, const void* x,
                                             const void* y, void* z, size_t n,
                                             precision_t precision,
                                             bool padded) {
-    const size_t core = snrt_vec_core_idx();
-    if (snrt_vec_use_multicore(SNRT_VEC_COST_AXPY, n, precision, padded))
-        return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, core,
-                                 SNRT_VEC_COMPUTE_CORES_LOG2, padded);
-    if (core != 0) return snrt_vec_is_valid_precision(precision);
-    return snrt_vv_axpy_impl(alpha, x, y, z, n, precision, 0, 0, padded);
+    const bool multi =
+        snrt_vec_use_multicore(SNRT_VEC_COST_AXPY, n, precision, padded);
+    const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
+    if (padded || (n & (((size_t)1 << lanes_log2) - 1)) == 0)
+        return snrt_vv_axpy_auto_run(alpha, x, y, z,
+                                     padded ? n : n >> lanes_log2, precision,
+                                     multi, true);
+    return snrt_vv_axpy_auto_run(alpha, x, y, z, n, precision, multi, false);
 }
 
 /**
