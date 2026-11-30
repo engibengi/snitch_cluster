@@ -1,10 +1,12 @@
-// Dot product on 1 and 8 cores (snrt_dot_cores_l1 and
-// snrt_dot_padded_cores_l1, vector_reduce_l1.h): interleaved split of the
-// words. The contiguous version this one replaced has its own test, in
+// Dot product on one core, on eight cores and automatic (snrt_dot_core_l1,
+// snrt_dot_l1, snrt_dot_auto_l1 and their padded versions, vector_reduce_l1.h):
+// interleaved split of the words. The contiguous version this one replaced
+// has its own test, in
 // experiments/dot_versions/v2_contiguous/tests/vector_dot_cores_l1.c. See
 // paper_notes/BANK_CONFLICTS.md.
 //
-// Correctness: every precision, accumulation mode, number of cores and length
+// Correctness: every precision, accumulation mode, mode (one core, eight cores,
+// automatic: both sides of its threshold) and length
 // (with and without a partial last word) on sparse data: the vectors are zero,
 // except for ones at chosen positions of both vectors, so the dot product is
 // the number of those positions (a small integer that every format represents
@@ -38,7 +40,7 @@
 
 // Lengths of the correctness check, in words: a power of two, the smallest
 // length, primes and an odd length, and the longest.
-static const unsigned check_words[] = {8, 9, 13, 75, 333, 2096};
+static const unsigned check_words[] = {8, 9, 13, 57, 58, 75, 333, 2096};
 #define N_CHECK (sizeof(check_words) / sizeof(check_words[0]))
 
 // The bits of the integers 1 to 8 in every format. FP16 and FP8 (E5M2, the top
@@ -92,12 +94,51 @@ static unsigned run_positions(int run, size_t n, size_t lanes, size_t cores,
     return k;
 }
 
+// The modes of the test: the one-core function (called by core 0, then a
+// barrier, so every core can check the result), the eight-core function and
+// the automatic one.
+enum { MODE_ONE, MODE_EIGHT, MODE_AUTO };
+static const char* const mode_names[3] = {"one core", "eight cores", "auto"};
+
+// One call in a mode: the general function (n elements) or the padded one
+// (`words` words).
+template <precision_t P, snrt_acc_t M>
+static inline void dot_call(unsigned mode, bool padded, uint8_t* a, uint8_t* b,
+                            void* scratch, uint8_t* res, size_t n,
+                            size_t words) {
+    if (mode == MODE_ONE) {
+        if (snrt_cluster_core_idx() == 0) {
+            if (padded)
+                snrt_dot_padded_core_l1(a, b, res, words, P, M);
+            else
+                snrt_dot_core_l1(a, b, res, n, P, M);
+        }
+        snrt_cluster_hw_barrier();
+    } else if (mode == MODE_EIGHT) {
+        if (padded)
+            snrt_dot_padded_l1(a, b, res, scratch, words, P, M);
+        else
+            snrt_dot_l1(a, b, res, scratch, n, P, M);
+    } else {
+        if (padded)
+            snrt_dot_padded_auto_l1(a, b, res, scratch, words, P, M);
+        else
+            snrt_dot_auto_l1(a, b, res, scratch, n, P, M);
+    }
+}
+
 template <precision_t P, snrt_acc_t M>
 __attribute__((noinline)) static unsigned check_one(
     const char* name, uint8_t* a, uint8_t* b, void* scratch, uint8_t* res,
-    size_t n, unsigned log2) {
+    size_t n, unsigned mode) {
     const size_t lanes = 8 / (size_t)P;
-    const size_t cores = (size_t)1 << log2;
+    // The cores the function splits the words among: the positions of the
+    // ones follow that split.
+    const size_t cores =
+        mode == MODE_ONE ? 1
+        : mode == MODE_EIGHT
+            ? 8
+            : (snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, P, false) ? 8 : 1);
     const precision_t rp = snrt_dot_result_precision(P, M);
     const unsigned core = snrt_cluster_core_idx();
     const int compute = snrt_is_compute_core();
@@ -131,12 +172,8 @@ __attribute__((noinline)) static unsigned check_one(
             const char* vname = variant == 1   ? " (padded)"
                                 : variant == 2 ? " (padded, caller-padded)"
                                                : "";
-            if (variant == 0)
-                snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
-            else
-                snrt_dot_padded_cores_l1(a, b, res, scratch,
-                                         n / lanes + (variant == 2 ? 1 : 0), P,
-                                         M, log2);
+            dot_call<P, M>(mode, variant != 0, a, b, scratch, res, n,
+                           n / lanes + (variant == 2 ? 1 : 0));
 
             if (compute) {
                 const uint64_t want = encode(rp, count);
@@ -147,11 +184,11 @@ __attribute__((noinline)) static unsigned check_one(
                     const uint8_t g = ((volatile uint8_t*)res)[i];
                     if (g != w) {
                         ++errors;
-                        printf("core %u: %s, %u words + %u, %u cores, "
+                        printf("core %u: %s, %u words + %u, %s, "
                                "run %c%s, byte %u: expected 0x%02x, "
                                "got 0x%02x\n",
                                core, name, (unsigned)(n / lanes),
-                               (unsigned)(n % lanes), (unsigned)cores,
+                               (unsigned)(n % lanes), mode_names[mode],
                                'A' + run, vname, i, (unsigned)w,
                                (unsigned)g);
                     }
@@ -183,10 +220,10 @@ static unsigned check_config(const char* name, uint8_t* a, uint8_t* b,
         for (unsigned t = 0; t < 3; ++t) {
             if (tails[t] >= lanes) continue;
             if (t == 2 && (tails[2] == tails[1] || tails[2] == 0)) continue;
-            for (unsigned log2 = 0; log2 < 4; log2 += 3)
+            for (unsigned mode = MODE_ONE; mode <= MODE_AUTO; ++mode)
                 errors += check_one<P, M>(name, a, b, scratch, res,
                                           check_words[w] * lanes + tails[t],
-                                          log2);
+                                          mode);
         }
     }
     return errors;
@@ -230,7 +267,7 @@ int main() {
     for (unsigned c = 0; c < snrt_cluster_core_num(); ++c)
         total += ((volatile unsigned*)core_errors)[c];
     if (core == 0)
-        printf("Dot product on 1 and 8 cores, interleaved split: %s (%u "
+        printf("Dot product on one core, eight cores and auto: %s (%u "
                "errors)\n",
                total ? "FAIL" : "PASS", total);
 

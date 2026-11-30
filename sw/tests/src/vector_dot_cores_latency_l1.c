@@ -1,7 +1,8 @@
-// Cycles of the dot product on 1 and 8 cores, with the interleaved split
-// (snrt_dot_cores_l1) and with the padded function
-// (snrt_dot_padded_cores_l1), for every precision (timing only, not a
-// pass/fail test; the correctness test is vector_dot_cores_l1.c). See
+// Cycles of the dot product on one core (snrt_dot_core_l1, called by core 0,
+// then a barrier), on eight cores (snrt_dot_l1) and automatic
+// (snrt_dot_auto_l1), and of their padded versions, for every precision
+// (timing only, not a pass/fail test; the correctness test is
+// vector_dot_cores_l1.c). See
 // paper_notes/BANK_CONFLICTS.md section 6d.
 //
 // Constant precision and mode, data in L1, a warm-up call, the mean of REPS
@@ -35,33 +36,70 @@ static const unsigned time_words[] = {
     192, 256, 333, 384, 512, 700, 768, 1024, 1536, 2048, 2096};
 #define N_TIME (sizeof(time_words) / sizeof(time_words[0]))
 
+// One call: MODE 0 one core, 1 eight cores, 2 automatic; the general function
+// (n elements) or the padded one (n words). Constants, so that each timed
+// function holds only the code of the function it times.
+template <precision_t P, snrt_acc_t M, unsigned MODE, bool PADDED>
+static inline __attribute__((always_inline)) void dot_call(
+    const uint8_t* a, const uint8_t* b, void* scratch, uint8_t* res,
+    size_t n) {
+    const unsigned mode = MODE;
+    const bool padded = PADDED;
+    if (mode == 0) {
+        if (snrt_cluster_core_idx() == 0) {
+            if (padded)
+                snrt_dot_padded_core_l1(a, b, res, n, P, M);
+            else
+                snrt_dot_core_l1(a, b, res, n, P, M);
+        }
+        snrt_cluster_hw_barrier();
+    } else if (mode == 1) {
+        if (padded)
+            snrt_dot_padded_l1(a, b, res, scratch, n, P, M);
+        else
+            snrt_dot_l1(a, b, res, scratch, n, P, M);
+    } else {
+        if (padded)
+            snrt_dot_padded_auto_l1(a, b, res, scratch, n, P, M);
+        else
+            snrt_dot_auto_l1(a, b, res, scratch, n, P, M);
+    }
+}
+
 // Cycles of one call, mean of REPS, as seen by core 0.
-template <precision_t P, snrt_acc_t M>
-__attribute__((noinline)) static unsigned time_call(const uint8_t* a,
-                                                    const uint8_t* b,
-                                                    void* scratch, uint8_t* res,
-                                                    size_t n, unsigned log2) {
-    snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);  // warm-up
+template <precision_t P, snrt_acc_t M, unsigned MODE, bool PADDED>
+__attribute__((noinline)) static unsigned time_one(const uint8_t* a,
+                                                   const uint8_t* b,
+                                                   void* scratch, uint8_t* res,
+                                                   size_t n) {
+    dot_call<P, M, MODE, PADDED>(a, b, scratch, res, n);  // warm-up
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
     for (int r = 0; r < REPS; ++r)
-        snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
+        dot_call<P, M, MODE, PADDED>(a, b, scratch, res, n);
     const uint32_t t1 = snrt_mcycle();
     return (t1 - t0 + REPS / 2) / REPS;
 }
 
-// The same for whole words (no partial word): the length is in words.
+// time_one() for a mode and variant known at run time.
 template <precision_t P, snrt_acc_t M>
-__attribute__((noinline)) static unsigned time_call_padded(
-    const uint8_t* a, const uint8_t* b, void* scratch, uint8_t* res,
-    size_t words, unsigned log2) {
-    snrt_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
-    snrt_cluster_hw_barrier();
-    const uint32_t t0 = snrt_mcycle();
-    for (int r = 0; r < REPS; ++r)
-        snrt_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
-    const uint32_t t1 = snrt_mcycle();
-    return (t1 - t0 + REPS / 2) / REPS;
+static unsigned time_call(unsigned mode, bool padded, const uint8_t* a,
+                          const uint8_t* b, void* scratch, uint8_t* res,
+                          size_t n) {
+    switch (mode * 2 + (padded ? 1 : 0)) {
+        case 0:
+            return time_one<P, M, 0, false>(a, b, scratch, res, n);
+        case 1:
+            return time_one<P, M, 0, true>(a, b, scratch, res, n);
+        case 2:
+            return time_one<P, M, 1, false>(a, b, scratch, res, n);
+        case 3:
+            return time_one<P, M, 1, true>(a, b, scratch, res, n);
+        case 4:
+            return time_one<P, M, 2, false>(a, b, scratch, res, n);
+        default:
+            return time_one<P, M, 2, true>(a, b, scratch, res, n);
+    }
 }
 
 template <precision_t P, snrt_acc_t M>
@@ -71,21 +109,21 @@ static void time_config(const char* name, uint8_t* a, uint8_t* b,
     const int core0 = snrt_cluster_core_idx() == 0;
     if (core0) {
         printf("%s\n", name);
-        printf("  words   1 core   8 cores   1 padded  8 padded\n");
+        printf("  words   1 core   8 cores      auto   1 padded  8 padded"
+               "     pauto\n");
     }
     for (unsigned w = 0; w < N_TIME; ++w) {
-        const unsigned t1 =
-            time_call<P, M>(a, b, scratch, res, time_words[w] * lanes, 0);
-        const unsigned t8 =
-            time_call<P, M>(a, b, scratch, res, time_words[w] * lanes, 3);
-        // Whole words, through the function for whole words.
-        const unsigned p1 =
-            time_call_padded<P, M>(a, b, scratch, res, time_words[w], 0);
-        const unsigned p8 =
-            time_call_padded<P, M>(a, b, scratch, res, time_words[w], 3);
+        const size_t n = time_words[w] * lanes;
+        unsigned t[6];
+        for (unsigned m = 0; m < 3; ++m) {
+            t[m] = time_call<P, M>(m, false, a, b, scratch, res, n);
+            // Whole words, through the function for whole words.
+            t[3 + m] =
+                time_call<P, M>(m, true, a, b, scratch, res, time_words[w]);
+        }
         if (core0)
-            printf("  %5u  %7u   %7u   %8u  %8u\n", time_words[w], t1, t8, p1,
-                   p8);
+            printf("  %5u  %7u   %7u   %7u   %8u  %8u  %8u\n", time_words[w],
+                   t[0], t[1], t[2], t[3], t[4], t[5]);
     }
     // Vectors with a partial last word: the general function gets `words`
     // words plus 1 element, and plus the most elements that still leave the
@@ -101,15 +139,16 @@ static void time_config(const char* name, uint8_t* a, uint8_t* b,
                 const size_t extra = k == 0 ? 1 : lanes - 1;
                 if (k == 1 && extra == 1) continue;  // FP32: same as k = 0
                 const size_t n = tail_words[w] * lanes + extra;
-                const unsigned t1 = time_call<P, M>(a, b, scratch, res, n, 0);
-                const unsigned t8 = time_call<P, M>(a, b, scratch, res, n, 3);
-                const unsigned p1 = time_call_padded<P, M>(
-                    a, b, scratch, res, tail_words[w] + 1, 0);
-                const unsigned p8 = time_call_padded<P, M>(
-                    a, b, scratch, res, tail_words[w] + 1, 3);
+                unsigned t[6];
+                for (unsigned m = 0; m < 3; ++m) {
+                    t[m] = time_call<P, M>(m, false, a, b, scratch, res, n);
+                    t[3 + m] = time_call<P, M>(m, true, a, b, scratch, res,
+                                               tail_words[w] + 1);
+                }
                 if (core0)
-                    printf("  %4u+%ue %6u   %7u   %8u  %8u\n", tail_words[w],
-                           (unsigned)extra, t1, t8, p1, p8);
+                    printf("  %4u+%ue %6u   %7u   %7u   %8u  %8u  %8u\n",
+                           tail_words[w], (unsigned)extra, t[0], t[1], t[2],
+                           t[3], t[4], t[5]);
             }
     }
     if (core0) printf("\n");

@@ -131,7 +131,8 @@ SNRT_VEC_INLINE size_t snrt_vec_lanes(precision_t precision) {
 typedef enum {
     SNRT_VEC_COST_SIMPLE,  // add, sub, mul, min, max: one cycle per word
     SNRT_VEC_COST_DIV,     // division: several cycles per word
-    SNRT_VEC_COST_AXPY     // axpy: one cycle per word in FP64, two when packed
+    SNRT_VEC_COST_AXPY,    // axpy: one cycle per word in FP64, two when packed
+    SNRT_VEC_COST_DOT      // dot product: the partial results are combined
 } snrt_vec_cost_class_t;
 
 /**
@@ -144,6 +145,7 @@ SNRT_VEC_INLINE size_t snrt_vec_min_words_multicore(snrt_vec_cost_class_t cls,
                                                bool padded) {
     if (cls == SNRT_VEC_COST_DIV) return 4;
     if (cls == SNRT_VEC_COST_AXPY) return precision == FP64 ? 13 : 6;
+    if (cls == SNRT_VEC_COST_DOT) return 58;
     return padded ? 13 : 16;
 }
 

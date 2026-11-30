@@ -605,24 +605,13 @@ SNRT_VEC_INLINE bool snrt_dot_padded_multi_impl(
 
 
 /**
- * @brief Dot product of two vectors in L1, across 2^cores_log2 of the compute
- *        cores of the cluster.
- * @details Interleaved split: with C cores, core c takes the whole 64-bit
- *          words c, c + C, c + 2C, ... (a stream with a stride of C words,
- *          starting at word c), so the work is balanced to within one word.
- *          The cores use disjoint sets of L1 banks, so two cores never request
- *          the same bank in the same cycle, whatever their timing (with
- *          contiguous slices, cores in lockstep whose slices start in the same
- *          bank lose about a quarter of the time; see
- *          paper_notes/BANK_CONFLICTS.md). The elements that do not fill a
- *          whole word are the partial word with index n_words; the core whose
- *          turn it is (n_words mod C) processes it. With one core, core 0 runs
- *          the whole vector. Each core stores its partial result in its own
- *          slot of the scratch memory; after a barrier, core 0 adds the
- *          partial results as a tree and writes the result; a second barrier
- *          makes it visible to every core. With one core, core 0 writes the
- *          result directly, and there is one barrier. The other cores only
- *          take part in the barriers.
+ * @brief Dot product of two vectors in L1, across the eight compute cores of
+ *        the cluster.
+ * @details Interleaved split: core c takes the whole 64-bit words c, c + 8,
+ *          c + 16, ..., and the partial word goes to the core whose turn it
+ *          is. Each core stores its partial result in its slot of the scratch
+ *          memory; after a barrier, core 0 adds them as a tree and writes the
+ *          result; a second barrier makes it visible to every core.
  * @param a Pointer to the first element of the first vector.
  * @param b Pointer to the first element of the second vector.
  * @param result Pointer where the result is written, as in
@@ -633,64 +622,66 @@ SNRT_VEC_INLINE bool snrt_dot_padded_multi_impl(
  * @param n Number of elements (not bytes).
  * @param precision Element precision of a and b: FP64, FP32, FP16 or FP8.
  * @param acc Accumulation precision, see the table at the top of the file.
- * @param cores_log2 Base-2 logarithm of the number of cores that compute:
- *                   0 (core 0 alone) or 3 (the eight compute cores). Two
- *                   and four cores are not offered: they were measured and
- *                   never pay (paper_notes/PENDING.md).
- * @return True if snrt_dot_supported(precision, acc) and cores_log2 is 0
- *         or 3; false otherwise, without accessing the buffers and without
- *         any barrier (every core sees the same result, so they all return
- *         early).
+ * @return True if snrt_dot_supported(precision, acc); false otherwise,
+ *         without accessing the buffers and without any barrier.
  * @pre Every core of the cluster calls this with the same arguments, the DMA
- *      core included, as it takes part in the barriers (it runs no FP
- *      instruction).
+ *      core included, as it takes part in the barriers.
  * @pre Same pointer and mode preconditions as snrt_dot_core_l1().
- * @pre For the best speed with several cores, the distance between the two
- *      vectors (b - a, in words) should be a multiple of 8, ideally 16: a
- *      stream of one vector of a core can still meet a stream of the other
- *      vector of another core otherwise (see BANK_CONFLICTS.md).
  * @note When it returns, the result is available to every core.
- */
-SNRT_VEC_INLINE bool snrt_dot_cores_l1(const void* a, const void* b,
-                                       void* result, void* scratch, size_t n,
-                                       precision_t precision, snrt_acc_t acc,
-                                       size_t cores_log2) {
-    return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc,
-                               cores_log2);
-}
-
-/**
- * @brief Dot product of two vectors in L1, across all the compute cores of the
- *        cluster: snrt_dot_cores_l1() with eight cores.
  */
 SNRT_VEC_INLINE bool snrt_dot_l1(const void* a, const void* b, void* result,
                                  void* scratch, size_t n, precision_t precision,
                                  snrt_acc_t acc) {
-    return snrt_dot_cores_l1(a, b, result, scratch, n, precision, acc, 3);
+    return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc,
+                               SNRT_VEC_COMPUTE_CORES_LOG2);
 }
 
 /**
- * @brief snrt_dot_cores_l1() for vectors of a whole number of 64-bit
- *        words, with the length given in WORDS (n_elements = words * lanes).
- * @details There is no partial word, so no code for it: faster and smaller
- *          than snrt_dot_cores_l1(). The caller pads the vectors (zero in
- *          at least one of them) when the length is not a whole number of
- *          words: the function never pads at run time.
+ * @brief Like snrt_dot_l1(), on core 0 alone below
+ *        snrt_vec_min_words_multicore() words, on the eight cores above.
  */
-SNRT_VEC_INLINE bool snrt_dot_padded_cores_l1(
-    const void* a, const void* b, void* result, void* scratch, size_t words,
-    precision_t precision, snrt_acc_t acc, size_t cores_log2) {
-    return snrt_dot_padded_multi_impl(a, b, result, scratch, words, precision,
-                                      acc, cores_log2);
+SNRT_VEC_INLINE bool snrt_dot_auto_l1(const void* a, const void* b,
+                                      void* result, void* scratch, size_t n,
+                                      precision_t precision, snrt_acc_t acc) {
+    if (snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, false))
+        return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc,
+                                   SNRT_VEC_COMPUTE_CORES_LOG2);
+    return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc, 0);
 }
 
 /**
- * @brief snrt_dot_padded_cores_l1() with all eight compute cores.
+ * @brief Like snrt_dot_core_l1(), with n in words, on padded buffers (the
+ *        padding is zero in at least one of the vectors).
+ */
+SNRT_VEC_INLINE bool snrt_dot_padded_core_l1(const void* a, const void* b,
+                                             void* result, size_t n,
+                                             precision_t precision,
+                                             snrt_acc_t acc) {
+    return snrt_dot_strided_impl(a, b, result, n, sizeof(uint64_t), a, b, 0,
+                                 precision, acc);
+}
+
+/**
+ * @brief Like snrt_dot_padded_core_l1(), on the eight compute cores.
  */
 SNRT_VEC_INLINE bool snrt_dot_padded_l1(const void* a, const void* b,
-                                        void* result, void* scratch,
-                                        size_t words, precision_t precision,
+                                        void* result, void* scratch, size_t n,
+                                        precision_t precision,
                                         snrt_acc_t acc) {
-    return snrt_dot_padded_cores_l1(a, b, result, scratch, words, precision,
-                                    acc, 3);
+    return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision, acc,
+                                      SNRT_VEC_COMPUTE_CORES_LOG2);
+}
+
+/**
+ * @brief Like snrt_dot_auto_l1(), with n in words, on padded buffers.
+ */
+SNRT_VEC_INLINE bool snrt_dot_padded_auto_l1(const void* a, const void* b,
+                                             void* result, void* scratch,
+                                             size_t n, precision_t precision,
+                                             snrt_acc_t acc) {
+    if (snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, true))
+        return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision,
+                                          acc, SNRT_VEC_COMPUTE_CORES_LOG2);
+    return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision, acc,
+                                      0);
 }
