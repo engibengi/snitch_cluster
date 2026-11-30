@@ -1,60 +1,46 @@
 /**
  * @file
- * @brief Vector reductions on data that is already in L1 (TCDM): dot product.
- * @details Reduce vectors to one scalar. The functions here take pointers into
- *          the cluster's L1 memory and do no DMA transfer; they are the compute
- *          building blocks for the default (L3) versions, as in the other
- *          vector_*_l1.h files.
+ * @brief Dot product of two vectors in L1.
+ * @details Six functions, as for the element-wise operations:
+ *          - snrt_dot_core_l1: on the calling core;
+ *          - snrt_dot_l1: on the eight compute cores, with a scratch buffer
+ *            for their partial results (snrt_vec_reduce_scratch_bytes());
+ *          - snrt_dot_auto_l1: on core 0 alone or on the eight cores, chosen
+ *            by the length (snrt_vec_min_words_multicore());
+ *          - snrt_dot_padded_core_l1, _padded_l1 and _padded_auto_l1: the
+ *            same, with n in words, for buffers the caller has padded to whole
+ *            words, the padding being zero in at least one vector.
  *
- *          Each reduction comes in two versions:
- *          - snrt_vec_<op>_core_l1: runs on the calling core only;
- *          - snrt_vec_<op>_l1: every core of the cluster calls it; the work is
- *            split among the compute cores (word by word, interleaved: core c
- *            takes the words c, c + 8, ...), and their partial results are
- *            combined. Unlike the elementwise functions, it contains barriers,
- *            because the partial results must be combined.
+ *          Common rules:
+ *          - a and b are in L1 and eight-byte aligned; result is naturally
+ *            aligned, and only its element is written;
+ *          - SSR is disabled on entry; the current rounding mode is used;
+ *          - on return, the result is stored; with the eight-core and auto
+ *            functions, it is visible to every core;
+ *          - every core of the cluster calls the eight-core and auto functions
+ *            with the same arguments, the DMA core included: they contain
+ *            barriers;
+ *          - give the precision and the accumulation as compile-time
+ *            constants: run-time values work, but inline the code of every
+ *            configuration;
+ *          - the additions are not in sequential order (four accumulators per
+ *            core, then the lanes, then the cores as a tree): the result can
+ *            differ in the last bits, and depends on the number of cores.
  *
- *          Precision and accumulation: give them as compile-time constants
- *          (written at the call, or the parameters of an always-inlined caller
- *          that receives them). The functions are always inlined, so the code
- *          folds to that configuration. Values known only at run time work,
- *          but then the code of every configuration is inlined at the call:
- *          larger and slower. A caller with a run-time precision switches on
- *          it once, at the top of its kernel, and calls a version of the
- *          kernel with constants.
+ *          Accumulation (snrt_acc_t), in the precision of the data or one step
+ *          wider with the expanding instructions:
  *
- *          Accumulation precision. The dot product can accumulate in the
- *          precision of the data (SNRT_ACC_SAME), or in a wider one
- *          (SNRT_ACC_WIDE) using the expanding instructions of the hardware.
- *          Each expanding instruction widens by one step only (FP8 to FP16,
- *          FP16 to FP32), and there is nothing wider than FP64, so:
+ *          | data | SNRT_ACC_SAME | SNRT_ACC_WIDE                       |
+ *          | ---- | ------------- | ----------------------------------- |
+ *          | FP64 | FP64          | not supported                       |
+ *          | FP32 | FP32          | not supported                       |
+ *          | FP16 | FP16          | FP32                                |
+ *          | FP8  | FP8           | FP16, lanes combined in FP32; FP32  |
  *
- *          | data | SNRT_ACC_SAME | SNRT_ACC_WIDE                         |
- *          | ---- | ------------- | ------------------------------------- |
- *          | FP64 | FP64          | not supported                         |
- *          | FP32 | FP32          | not supported                         |
- *          | FP16 | FP16          | products accumulate in FP32; FP32     |
- *          | FP8  | FP8           | products accumulate in FP16; the lanes|
- *          |      |               | are combined in FP32; FP32            |
+ *          The result has the precision of snrt_dot_result_precision().
  *
- *          The result has the precision given by
- *          snrt_dot_result_precision().
- *
- *          Order of summation. To reach one instruction per cycle, each core
- *          uses four independent accumulators (the latency of the multiply-add
- *          is four cycles, see sw/tests/src/fpu_latency.c), the lanes of a
- *          packed word are summed separately, and the cores' partial results
- *          are added as a balanced tree ((0+1)+(2+3))+((4+5)+(6+7)), three
- *          dependent additions instead of seven. Floating-point addition is
- *          not associative,
- *          so the result can differ in the last bits from a sequential sum, and
- *          it depends on the number of cores.
- *
- *          Whole words. A _padded variant of each multicore function takes
- *          the length in 64-bit words and has no code for a partial word; the
- *          caller pads the vectors (never done at run time).
- *
- *          Operations available: dot.
+ *          Layout, eight cores: to avoid bank conflicts, put b a multiple of 8
+ *          words (ideally 16) after a.
  */
 
 #pragma once
@@ -76,8 +62,8 @@ typedef enum {
 } snrt_acc_t;
 
 /**
- * @brief Check that a dot product exists for a precision and accumulation
- *        mode (see the table at the top of the file).
+ * @brief Whether the dot product exists for @p precision and @p acc (see the
+ *        table in the file description).
  */
 SNRT_VEC_INLINE bool snrt_dot_supported(precision_t precision, snrt_acc_t acc) {
     if (!snrt_vec_is_valid_precision(precision)) return false;
@@ -201,9 +187,8 @@ SNRT_VEC_INLINE void snrt_dot_add(precision_t acc_precision, double* dst_p,
 }
 
 /**
- * @brief Store the element in the low bits of a register, with a store of
- *        exactly the size of the element.
- * @param result Pointer to the destination, naturally aligned.
+ * @brief Store the element in the low bits of @p value at @p result, with a
+ *        store of exactly its size.
  */
 SNRT_VEC_INLINE void snrt_dot_store(precision_t precision, void* result,
                                     double value) {
@@ -391,16 +376,11 @@ SNRT_VEC_INLINE void snrt_dot_slice(const void* a, const void* b, void* result,
 }
 
 /**
- * @brief Add the eight partial results of the cores and store the sum.
- * @details A tree: the eight loads and the four additions of the first level
- *          are independent, so the FPU pipeline stays full, and only three
- *          additions are dependent (a chain of eight would wait four cycles
- *          for each). The partials are in the low lane of zero-padded words, so
- *          a lane-wise add is a scalar add. Waits for the FPU, so the result is
- *          stored on return.
- * @param slots The eight partial results, one 64-bit word each, in core order.
- * @param precision Precision of the partial results and of the sum.
- * @param result Where the sum is written (one element of that precision).
+ * @brief Add the eight partial results in @p slots (one word per core, the
+ *        value in the low lane, the rest zero) and store the sum at @p result.
+ * @details As a tree: the first level is four independent additions, so only
+ *          three additions wait for each other. Waits for the FPU, so the
+ *          result is stored on return.
  */
 SNRT_VEC_INLINE void snrt_dot_combine8(const uint64_t* slots,
                                        precision_t precision, void* result) {
@@ -511,39 +491,24 @@ SNRT_VEC_INLINE bool snrt_dot_auto_run(const void* a, const void* b,
 //==============================================================================
 
 /**
- * @brief Number of bytes of scratch memory that snrt_dot_l1() needs.
+ * @brief Bytes of scratch memory that the eight-core and auto functions need.
  */
 SNRT_VEC_INLINE size_t snrt_vec_reduce_scratch_bytes() {
     return SNRT_VEC_COMPUTE_CORES * sizeof(uint64_t);
 }
 
 /**
- * @brief Dot product of two vectors in L1, on the calling core only.
- * @details result = sum of a[i] * b[i] for i in [0, n). Whole 64-bit words are
- *          processed by an SSR/FREP loop with four independent accumulators
- *          (FP64: fused multiply-add; FP32, FP16, FP8: vfmac; wide
- *          accumulation: vfdotpex). Elements that do not fill a whole word are
- *          processed through zero-padded temporary words, so no memory outside
- *          the n elements is read. The lanes and the accumulators are then
- *          combined.
- * @param a Pointer to the first element of the first vector.
- * @param b Pointer to the first element of the second vector.
- * @param result Pointer where the result is written: one element, naturally
- *               aligned, of precision snrt_dot_result_precision(). Only
- *               the bytes of that element are written.
- * @param n Number of elements (not bytes). n = 0 gives zero.
- * @param precision Element precision of a and b: FP64, FP32, FP16 or FP8.
- * @param acc Accumulation precision, see the table at the top of the file.
- * @return True if snrt_dot_supported(precision, acc); false otherwise,
- *         without accessing the buffers.
- * @pre a and b point into L1 (TCDM), are eight-byte aligned and cover n
- *      elements. result points into L1 and may be any natural alignment.
- * @pre SSR is disabled, and the calling core supports the selected
- *      instructions.
- * @note The current FP rounding mode is used. The sum order is described at
- *       the top of the file.
- * @note The FP pipeline is drained before returning, so the result is stored
- *       when the call returns.
+ * @brief result = sum of a[i] * b[i] for i in [0, n), on the calling core.
+ * @param a First vector.
+ * @param b Second vector.
+ * @param result Where the result is written: one element of
+ *               snrt_dot_result_precision().
+ * @param n Number of elements.
+ * @param precision FP64, FP32, FP16 or FP8.
+ * @param acc Accumulation (see the file description).
+ * @return False if the dot product does not exist for precision and acc
+ *         (snrt_dot_supported()).
+ * @pre a and b are in L1, eight-byte aligned, and cover n elements.
  */
 SNRT_VEC_INLINE bool snrt_dot_core_l1(const void* a, const void* b,
                                       void* result, size_t n,
@@ -552,29 +517,9 @@ SNRT_VEC_INLINE bool snrt_dot_core_l1(const void* a, const void* b,
 }
 
 /**
- * @brief Dot product of two vectors in L1, across the eight compute cores of
- *        the cluster.
- * @details Interleaved split: core c takes the whole 64-bit words c, c + 8,
- *          c + 16, ..., and the partial word goes to the core whose turn it
- *          is. Each core stores its partial result in its slot of the scratch
- *          memory; after a barrier, core 0 adds them as a tree and writes the
- *          result; a second barrier makes it visible to every core.
- * @param a Pointer to the first element of the first vector.
- * @param b Pointer to the first element of the second vector.
- * @param result Pointer where the result is written, as in
- *               snrt_dot_core_l1(). Written by core 0.
- * @param scratch Pointer to at least snrt_vec_reduce_scratch_bytes() bytes of
- *                L1 memory, eight-byte aligned, for the partial results. Its
- *                contents are overwritten.
- * @param n Number of elements (not bytes).
- * @param precision Element precision of a and b: FP64, FP32, FP16 or FP8.
- * @param acc Accumulation precision, see the table at the top of the file.
- * @return True if snrt_dot_supported(precision, acc); false otherwise,
- *         without accessing the buffers and without any barrier.
- * @pre Every core of the cluster calls this with the same arguments, the DMA
- *      core included, as it takes part in the barriers.
- * @pre Same pointer and mode preconditions as snrt_dot_core_l1().
- * @note When it returns, the result is available to every core.
+ * @brief Like snrt_dot_core_l1(), on the eight compute cores.
+ * @param scratch At least snrt_vec_reduce_scratch_bytes() bytes of L1,
+ *                eight-byte aligned, for the partial results (overwritten).
  */
 SNRT_VEC_INLINE bool snrt_dot_l1(const void* a, const void* b, void* result,
                                  void* scratch, size_t n, precision_t precision,
@@ -585,8 +530,7 @@ SNRT_VEC_INLINE bool snrt_dot_l1(const void* a, const void* b, void* result,
 }
 
 /**
- * @brief Like snrt_dot_l1(), on core 0 alone below
- *        snrt_vec_min_words_multicore() words, on the eight cores above.
+ * @brief Like snrt_dot_l1(), on one core or eight, chosen by the vec length.
  */
 SNRT_VEC_INLINE bool snrt_dot_auto_l1(const void* a, const void* b,
                                       void* result, void* scratch, size_t n,
@@ -597,8 +541,7 @@ SNRT_VEC_INLINE bool snrt_dot_auto_l1(const void* a, const void* b,
 }
 
 /**
- * @brief Like snrt_dot_core_l1(), with n in words, on padded buffers (the
- *        padding is zero in at least one of the vectors).
+ * @brief Like snrt_dot_core_l1(), with n in words, on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_dot_padded_core_l1(const void* a, const void* b,
                                              void* result, size_t n,
