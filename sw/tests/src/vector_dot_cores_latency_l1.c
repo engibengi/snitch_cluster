@@ -1,6 +1,6 @@
 // Cycles of the dot product on 1 and 8 cores, with the interleaved split
-// (snrt_vec_dot_cores_l1) and with the padded function
-// (snrt_vec_dot_padded_cores_l1), for every precision (timing only, not a
+// (snrt_dot_cores_l1) and with the padded function
+// (snrt_dot_padded_cores_l1), for every precision (timing only, not a
 // pass/fail test; the correctness test is vector_dot_cores_l1.c). See
 // paper_notes/BANK_CONFLICTS.md section 6d.
 //
@@ -41,11 +41,11 @@ __attribute__((noinline)) static unsigned time_call(const uint8_t* a,
                                                     const uint8_t* b,
                                                     void* scratch, uint8_t* res,
                                                     size_t n, unsigned log2) {
-    snrt_vec_dot_cores_l1(a, b, res, scratch, n, P, M, log2);  // warm-up
+    snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);  // warm-up
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
     for (int r = 0; r < REPS; ++r)
-        snrt_vec_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
+        snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
     const uint32_t t1 = snrt_mcycle();
     return (t1 - t0 + REPS / 2) / REPS;
 }
@@ -55,11 +55,11 @@ template <precision_t P, snrt_acc_t M>
 __attribute__((noinline)) static unsigned time_call_padded(
     const uint8_t* a, const uint8_t* b, void* scratch, uint8_t* res,
     size_t words, unsigned log2) {
-    snrt_vec_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
+    snrt_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
     for (int r = 0; r < REPS; ++r)
-        snrt_vec_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
+        snrt_dot_padded_cores_l1(a, b, res, scratch, words, P, M, log2);
     const uint32_t t1 = snrt_mcycle();
     return (t1 - t0 + REPS / 2) / REPS;
 }

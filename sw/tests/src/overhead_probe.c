@@ -154,7 +154,7 @@ __attribute__((noinline)) static void abl_dispatch(const void* a, const void* b,
                                                    void* res, size_t n,
                                                    precision_t prec,
                                                    snrt_acc_t acc) {
-    if (!snrt_vec_dot_supported(prec, acc)) return;
+    if (!snrt_dot_supported(prec, acc)) return;
     const size_t words = n >> snrt_vec_lanes_log2(prec);  // no division
     if (prec == FP64)
         hand_fp64_body(a, b, res, words);
@@ -228,12 +228,12 @@ __attribute__((noinline)) static void f_save_int() {
 __attribute__((noinline)) static void w_lib(const void* a, const void* b,
                                             void* res, size_t n, unsigned prec,
                                             unsigned acc) {
-    snrt_vec_dot_core_l1(a, b, res, n, (precision_t)prec, (snrt_acc_t)acc);
+    snrt_dot_core_l1(a, b, res, n, (precision_t)prec, (snrt_acc_t)acc);
 }
-#define W_CONST(NAME, PREC, ACC)                                            \
+#define W_CONST(NAME, PREC, ACC)                                             \
     __attribute__((noinline)) static void NAME(const void* a, const void* b, \
-                                               void* res, size_t n) {       \
-        snrt_vec_dot_core_l1(a, b, res, n, PREC, ACC);                      \
+                                               void* res, size_t n) {        \
+        snrt_dot_core_l1(a, b, res, n, PREC, ACC);                           \
     }
 W_CONST(w_const_fp64, FP64, SNRT_ACC_SAME)
 W_CONST(w_const_fp32, FP32, SNRT_ACC_SAME)
@@ -244,7 +244,7 @@ W_CONST(w_const_fp8_wide, FP8, SNRT_ACC_WIDE)
 __attribute__((noinline)) static void w_multi_fp32(const void* a, const void* b,
                                                    void* res, void* scratch,
                                                    size_t n) {
-    snrt_vec_dot_l1(a, b, res, scratch, n, FP32, SNRT_ACC_SAME);
+    snrt_dot_l1(a, b, res, scratch, n, FP32, SNRT_ACC_SAME);
 }
 
 // Wrappers that the compiler cannot inline, so that every repetition of a
@@ -479,7 +479,7 @@ int main() {
         static const unsigned words_list[] = {0, 16, 256};
         if (core0) {
             printf("2. Ablation (cycles, one call, whole words only)\n");
-            printf("   library  = snrt_vec_dot_core_l1\n");
+            printf("   library  = snrt_dot_core_l1\n");
             printf("   hand     = fixed function\n");
             printf("   +div     = hand, with lanes = 8 / precision and words = "
                    "n / lanes at run time (FP32 only)\n");
@@ -489,7 +489,7 @@ int main() {
             printf("   (library - +switch is what is left: the partial-word "
                    "path, the supported check and the run-time choice "
                    "of the library)\n");
-            printf("   const    = snrt_vec_dot_core_l1 called with the "
+            printf("   const    = snrt_dot_core_l1 called with the "
                    "precision and the mode as constants,\n"
                    "              so that the choices on them are removed at "
                    "compile time (the length is still a run-time value)\n");
@@ -588,7 +588,7 @@ int main() {
             const int predicted =
                 t_ids + t_split + lib0 + 2 * t_barrier + t_combine;
             printf("3. Multicore call, FP32, zero words (cycles)\n");
-            printf("   measured (snrt_vec_dot_l1, mean of 8)   %6d.%02d  "
+            printf("   measured (snrt_dot_l1, mean of 8)       %6d.%02d  "
                    "(min %u, max %u)\n",
                    measured / 100, measured % 100, (unsigned)lo, (unsigned)hi);
             printf("   core ids and counts                     %6d.%02d\n",
@@ -612,7 +612,7 @@ int main() {
 
     //--------------------------------------------------------------------------
     // 3b. The phases of the multicore call, per core (FP32, zero words)
-    //     The steps of snrt_vec_dot_l1, written out, with a timestamp after
+    //     The steps of snrt_dot_l1, written out, with a timestamp after
     //     each:
     //     (1) the single-core call on the core's own slice; (2) the wait at the
     //     first barrier; (3) the combine of the partials, on core 0; (4) the

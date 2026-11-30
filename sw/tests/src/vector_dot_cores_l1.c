@@ -1,5 +1,5 @@
-// Dot product on 1 and 8 cores (snrt_vec_dot_cores_l1 and
-// snrt_vec_dot_padded_cores_l1, vector_reduce_l1.h): interleaved split of the
+// Dot product on 1 and 8 cores (snrt_dot_cores_l1 and
+// snrt_dot_padded_cores_l1, vector_reduce_l1.h): interleaved split of the
 // words. The contiguous version this one replaced has its own test, in
 // experiments/dot_versions/v2_contiguous/tests/vector_dot_cores_l1.c. See
 // paper_notes/BANK_CONFLICTS.md.
@@ -98,7 +98,7 @@ __attribute__((noinline)) static unsigned check_one(
     size_t n, unsigned log2) {
     const size_t lanes = 8 / (size_t)P;
     const size_t cores = (size_t)1 << log2;
-    const precision_t rp = snrt_vec_dot_result_precision(P, M);
+    const precision_t rp = snrt_dot_result_precision(P, M);
     const unsigned core = snrt_cluster_core_idx();
     const int compute = snrt_is_compute_core();
     unsigned errors = 0;
@@ -132,11 +132,11 @@ __attribute__((noinline)) static unsigned check_one(
                                 : variant == 2 ? " (padded, caller-padded)"
                                                : "";
             if (variant == 0)
-                snrt_vec_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
+                snrt_dot_cores_l1(a, b, res, scratch, n, P, M, log2);
             else
-                snrt_vec_dot_padded_cores_l1(
-                    a, b, res, scratch, n / lanes + (variant == 2 ? 1 : 0), P,
-                    M, log2);
+                snrt_dot_padded_cores_l1(a, b, res, scratch,
+                                         n / lanes + (variant == 2 ? 1 : 0), P,
+                                         M, log2);
 
             if (compute) {
                 const uint64_t want = encode(rp, count);

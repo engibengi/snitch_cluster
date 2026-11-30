@@ -18,14 +18,14 @@
 // partial word (the tail) of one element or of the largest partial size.
 // For every configuration the table has the columns:
 //   tail:   elements in the partial last word (0 if none);
-//   single: cycles of snrt_vec_dot_core_l1 on one core (timed on core 0),
+//   single: cycles of snrt_dot_core_l1 on one core (timed on core 0),
 //           precision and accumulation constants (how the library is meant
 //           to be called);
 //   hand:   cycles of the hand-written single function (whole words only);
 //   diff:   single minus hand: the cost of the library's generic structure;
 //   extra:  single minus the words, that is, the cycles beyond one cycle per
 //           word, which is the best that the two streams allow;
-//   multi:  cycles of snrt_vec_dot_l1 as seen by core 0, with all the compute
+//   multi:  cycles of snrt_dot_l1 as seen by core 0, with all the compute
 //           cores working, including the barriers and the combine (constants);
 //   singleR, multiR: the same two calls with the precision and the
 //           accumulation known only at run time (read from memory): the code
@@ -237,9 +237,9 @@ template <precision_t P, snrt_acc_t A>
 __attribute__((noinline)) static uint32_t time_single(const void* a,
                                                       const void* b, void* res,
                                                       size_t n) {
-    snrt_vec_dot_core_l1(a, b, res, n, P, A);
+    snrt_dot_core_l1(a, b, res, n, P, A);
     const uint32_t t0 = snrt_mcycle();
-    snrt_vec_dot_core_l1(a, b, res, n, P, A);
+    snrt_dot_core_l1(a, b, res, n, P, A);
     const uint32_t t1 = snrt_mcycle();
     return t1 - t0;
 }
@@ -248,9 +248,9 @@ __attribute__((noinline)) static uint32_t time_single(const void* a,
 __attribute__((noinline)) static uint32_t time_single_rt(
     const void* a, const void* b, void* res, size_t n, precision_t prec,
     snrt_acc_t acc) {
-    snrt_vec_dot_core_l1(a, b, res, n, prec, acc);
+    snrt_dot_core_l1(a, b, res, n, prec, acc);
     const uint32_t t0 = snrt_mcycle();
-    snrt_vec_dot_core_l1(a, b, res, n, prec, acc);
+    snrt_dot_core_l1(a, b, res, n, prec, acc);
     const uint32_t t1 = snrt_mcycle();
     return t1 - t0;
 }
@@ -261,10 +261,10 @@ template <precision_t P, snrt_acc_t A>
 __attribute__((noinline)) static uint32_t time_multi(const void* a,
                                                      const void* b, void* res,
                                                      void* scratch, size_t n) {
-    snrt_vec_dot_l1(a, b, res, scratch, n, P, A);  // warm-up
+    snrt_dot_l1(a, b, res, scratch, n, P, A);  // warm-up
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
-    snrt_vec_dot_l1(a, b, res, scratch, n, P, A);
+    snrt_dot_l1(a, b, res, scratch, n, P, A);
     const uint32_t t1 = snrt_mcycle();
     return t1 - t0;
 }
@@ -272,10 +272,10 @@ __attribute__((noinline)) static uint32_t time_multi(const void* a,
 __attribute__((noinline)) static uint32_t time_multi_rt(
     const void* a, const void* b, void* res, void* scratch, size_t n,
     precision_t prec, snrt_acc_t acc) {
-    snrt_vec_dot_l1(a, b, res, scratch, n, prec, acc);  // warm-up
+    snrt_dot_l1(a, b, res, scratch, n, prec, acc);  // warm-up
     snrt_cluster_hw_barrier();
     const uint32_t t0 = snrt_mcycle();
-    snrt_vec_dot_l1(a, b, res, scratch, n, prec, acc);
+    snrt_dot_l1(a, b, res, scratch, n, prec, acc);
     const uint32_t t1 = snrt_mcycle();
     return t1 - t0;
 }

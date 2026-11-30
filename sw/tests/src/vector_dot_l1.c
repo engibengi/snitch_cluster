@@ -99,7 +99,7 @@ typedef struct {
 // Check a result slot: the element, then sentinel bytes.
 static unsigned check_slot(const char* what, const Cfg* k, unsigned core,
                            const volatile uint8_t* got, unsigned n) {
-    const precision_t rp = snrt_vec_dot_result_precision(k->prec, k->acc);
+    const precision_t rp = snrt_dot_result_precision(k->prec, k->acc);
     const unsigned es = (unsigned)rp;
     const uint64_t want = encode(rp, dot_ref(k->kind, n));
     unsigned errors = 0;
@@ -178,24 +178,22 @@ int main() {
     // Every core calls the multicore version (it contains barriers); the work
     // is split among the compute cores.
     for (unsigned c = 0; c < 6; ++c)
-        if (!snrt_vec_dot_l1(cfgs[c].a, cfgs[c].b, res + c * SLOT, scratch, N,
-                             cfgs[c].prec, cfgs[c].acc))
+        if (!snrt_dot_l1(cfgs[c].a, cfgs[c].b, res + c * SLOT, scratch, N,
+                         cfgs[c].prec, cfgs[c].acc))
             ++errors;
 
     // Wide accumulation does not exist for FP32 and FP64: false, and nothing
     // is written.
-    if (snrt_vec_dot_l1(a64, b64, res_unsupported, scratch, N, FP64,
-                        SNRT_ACC_WIDE))
+    if (snrt_dot_l1(a64, b64, res_unsupported, scratch, N, FP64, SNRT_ACC_WIDE))
         ++errors;
-    if (snrt_vec_dot_l1(a32, b32, res_unsupported, scratch, N, FP32,
-                        SNRT_ACC_WIDE))
+    if (snrt_dot_l1(a32, b32, res_unsupported, scratch, N, FP32, SNRT_ACC_WIDE))
         ++errors;
 
     // The result is available to every core: each compute core checks all of
     // them.
     if (compute) {
         for (unsigned c = 0; c < 6; ++c)
-            errors += check_slot("vec_dot_l1", &cfgs[c], core,
+            errors += check_slot("dot_l1", &cfgs[c], core,
                                  (volatile uint8_t*)res + c * SLOT, N);
         for (unsigned b = 0; b < SLOT; ++b)
             if (((volatile uint8_t*)res_unsupported)[b] != SENTINEL) {
@@ -210,10 +208,10 @@ int main() {
         for (unsigned c = 0; c < 6; ++c) {
             uint8_t* mine = res_core + (core * 6 + c) * SLOT;
             fill(mine, SLOT, SENTINEL);
-            if (!snrt_vec_dot_core_l1(cfgs[c].a, cfgs[c].b, mine, N,
-                                      cfgs[c].prec, cfgs[c].acc))
+            if (!snrt_dot_core_l1(cfgs[c].a, cfgs[c].b, mine, N, cfgs[c].prec,
+                                  cfgs[c].acc))
                 ++errors;
-            errors += check_slot("vec_dot_core_l1", &cfgs[c], core,
+            errors += check_slot("dot_core_l1", &cfgs[c], core,
                                  (volatile uint8_t*)mine, N);
         }
     }

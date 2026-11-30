@@ -1,8 +1,8 @@
 // Edge cases of the dot product on data in L1:
-//  1. Only a subset of the compute cores runs (snrt_vec_dot_core_l1 on a slice
+//  1. Only a subset of the compute cores runs (snrt_dot_core_l1 on a slice
 //     of the vectors, the others stay idle): each core checks its own partial
 //     result. Each core alone, and groups; slices can be empty.
-//  2. Many vector lengths through the multicore snrt_vec_dot_l1: empty,
+//  2. Many vector lengths through the multicore snrt_dot_l1: empty,
 //     shorter than a word, exactly one word per core, one element more, ...
 // Every precision and accumulation mode is tested. The DMA core only takes part
 // in the barriers.
@@ -121,7 +121,7 @@ typedef struct {
 static unsigned check_slot(const Cfg* k, unsigned mask, unsigned n,
                            unsigned core, const volatile uint8_t* got,
                            unsigned from, unsigned to) {
-    const precision_t rp = snrt_vec_dot_result_precision(k->prec, k->acc);
+    const precision_t rp = snrt_dot_result_precision(k->prec, k->acc);
     const unsigned es = (unsigned)rp;
     const uint64_t want = encode(rp, dot_ref(k->kind, from, to));
     unsigned errors = 0;
@@ -156,9 +156,9 @@ static unsigned run_subset(const Cfg* k, unsigned mask, unsigned n,
     const size_t offset = first * sizeof(uint64_t);
     unsigned errors = 0;
     fill(slot, SLOT, SENTINEL);
-    if (!snrt_vec_dot_core_l1((const uint8_t*)k->a + offset,
-                              (const uint8_t*)k->b + offset, slot, elems,
-                              k->prec, k->acc))
+    if (!snrt_dot_core_l1((const uint8_t*)k->a + offset,
+                          (const uint8_t*)k->b + offset, slot, elems, k->prec,
+                          k->acc))
         ++errors;
     return errors + check_slot(k, mask, n, core, (volatile uint8_t*)slot, start,
                                start + elems);
@@ -236,7 +236,7 @@ int main() {
             const unsigned n = lengths[l];
             if (core == 0) fill(res, SLOT, SENTINEL);
             snrt_cluster_hw_barrier();
-            if (!snrt_vec_dot_l1(k->a, k->b, res, scratch, n, k->prec, k->acc))
+            if (!snrt_dot_l1(k->a, k->b, res, scratch, n, k->prec, k->acc))
                 ++errors;
             // The result is available to every core: each checks it.
             if (compute)
