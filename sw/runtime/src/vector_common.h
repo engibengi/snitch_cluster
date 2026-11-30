@@ -162,18 +162,6 @@ SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
     return words >= snrt_vec_min_words_multicore(cls, precision, padded);
 }
 
-/**
- * @brief snrt_vec_use_multicore() as a base-2 logarithm of the core count:
- *        SNRT_VEC_COMPUTE_CORES_LOG2 or 0.
- */
-SNRT_VEC_INLINE size_t snrt_vec_auto_cores_log2(snrt_vec_cost_class_t cls,
-                                                size_t n, precision_t precision,
-                                                bool padded) {
-    return snrt_vec_use_multicore(cls, n, precision, padded)
-               ? (size_t)SNRT_VEC_COMPUTE_CORES_LOG2
-               : (size_t)0;
-}
-
 //==============================================================================
 // Split of the words among the cores
 //==============================================================================

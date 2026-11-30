@@ -255,6 +255,21 @@ SNRT_VEC_INLINE bool snrt_vs_impl(snrt_vs_op_t op, const void* a, const void* s,
     return true;
 }
 
+/**
+ * @brief Implementation of the _auto functions, as snrt_vv_auto_impl().
+ */
+SNRT_VEC_INLINE bool snrt_vs_auto_impl(snrt_vs_op_t op,
+                                       snrt_vec_cost_class_t cls, const void* a,
+                                       const void* s, void* c, size_t n,
+                                       precision_t precision, bool padded) {
+    const size_t core = snrt_vec_core_idx();
+    if (snrt_vec_use_multicore(cls, n, precision, padded))
+        return snrt_vs_impl(op, a, s, c, n, precision, core,
+                            SNRT_VEC_COMPUTE_CORES_LOG2, padded);
+    if (core != 0) return snrt_vs_supported(op, precision);
+    return snrt_vs_impl(op, a, s, c, n, precision, 0, 0, padded);
+}
+
 #undef SNRT_VS_LOAD_ASM
 #undef SNRT_VS_LOOP_ASM
 #undef SNRT_VS_WORD_ASM
@@ -316,10 +331,8 @@ SNRT_VEC_INLINE bool snrt_vs_add_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_add_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_ADD, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_ADD, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -328,10 +341,8 @@ SNRT_VEC_INLINE bool snrt_vs_add_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_add_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_ADD, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
-        true);
+    return snrt_vs_auto_impl(SNRT_VS_ADD, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, true);
 }
 
 //------------------------------------------------------------------------------
@@ -387,10 +398,8 @@ SNRT_VEC_INLINE bool snrt_vs_sub_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_sub_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_SUB, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_SUB, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -399,10 +408,8 @@ SNRT_VEC_INLINE bool snrt_vs_sub_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_sub_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_SUB, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
-        true);
+    return snrt_vs_auto_impl(SNRT_VS_SUB, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, true);
 }
 
 //------------------------------------------------------------------------------
@@ -458,10 +465,8 @@ SNRT_VEC_INLINE bool snrt_vs_mul_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_mul_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MUL, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_MUL, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -470,10 +475,8 @@ SNRT_VEC_INLINE bool snrt_vs_mul_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_mul_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MUL, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
-        true);
+    return snrt_vs_auto_impl(SNRT_VS_MUL, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, true);
 }
 
 //------------------------------------------------------------------------------
@@ -529,10 +532,8 @@ SNRT_VEC_INLINE bool snrt_vs_div_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_div_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_DIV, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_DIV, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_DIV, SNRT_VEC_COST_DIV, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -541,9 +542,8 @@ SNRT_VEC_INLINE bool snrt_vs_div_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_div_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_DIV, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_DIV, n, precision, true), true);
+    return snrt_vs_auto_impl(SNRT_VS_DIV, SNRT_VEC_COST_DIV, a, s, c, n,
+                             precision, true);
 }
 
 //------------------------------------------------------------------------------
@@ -601,10 +601,8 @@ SNRT_VEC_INLINE bool snrt_vs_min_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_min_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MIN, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_MIN, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -613,10 +611,8 @@ SNRT_VEC_INLINE bool snrt_vs_min_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_min_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MIN, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
-        true);
+    return snrt_vs_auto_impl(SNRT_VS_MIN, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, true);
 }
 
 //------------------------------------------------------------------------------
@@ -674,10 +670,8 @@ SNRT_VEC_INLINE bool snrt_vs_max_padded_l1(const void* a, const void* s,
  */
 SNRT_VEC_INLINE bool snrt_vs_max_auto_l1(const void* a, const void* s, void* c,
                                          size_t n, precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MAX, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, false),
-        false);
+    return snrt_vs_auto_impl(SNRT_VS_MAX, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, false);
 }
 
 /**
@@ -686,8 +680,6 @@ SNRT_VEC_INLINE bool snrt_vs_max_auto_l1(const void* a, const void* s, void* c,
 SNRT_VEC_INLINE bool snrt_vs_max_padded_auto_l1(const void* a, const void* s,
                                                 void* c, size_t n,
                                                 precision_t precision) {
-    return snrt_vs_impl(
-        SNRT_VS_MAX, a, s, c, n, precision, snrt_vec_core_idx(),
-        snrt_vec_auto_cores_log2(SNRT_VEC_COST_SIMPLE, n, precision, true),
-        true);
+    return snrt_vs_auto_impl(SNRT_VS_MAX, SNRT_VEC_COST_SIMPLE, a, s, c, n,
+                             precision, true);
 }
