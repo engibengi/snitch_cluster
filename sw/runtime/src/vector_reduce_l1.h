@@ -94,6 +94,11 @@ SNRT_VEC_INLINE precision_t snrt_dot_result_precision(precision_t precision,
     return acc == SNRT_ACC_WIDE ? FP32 : precision;
 }
 
+// Words per iteration of the main loop, one accumulator each: the multiply-add
+// latency is hidden by that many independent accumulations. Must match the
+// instructions of SNRT_DOT_LOOP_GROUPS_ASM and SNRT_DOT_LOOP_GROUPS_FP64_ASM.
+#define SNRT_DOT_UNROLL 4
+
 // Four independent accumulators, a0 ... a3, one per hardware-loop instruction.
 // groups > 0.
 #define SNRT_DOT_LOOP_GROUPS_ASM(instruction, groups, a0, a1, a2, a3)        \
@@ -125,6 +130,19 @@ SNRT_VEC_INLINE precision_t snrt_dot_result_precision(precision_t precision,
             "fld %[x], 0(%[in0]) \n"                            \
             "fld %[y], 0(%[in1]) \n"                            \
             instruction " %[a0], %[x], %[y] \n"                 \
+            : [ a0 ] "+f"(a0), [ x ] "=&f"(x_), [ y ] "=&f"(y_) \
+            : [ in0 ] "r"(in0), [ in1 ] "r"(in1)                \
+            : "memory");                                        \
+    } while (0)
+
+// The same in FP64: a fused multiply-add into its fourth operand.
+#define SNRT_DOT_WORD_FP64_ASM(in0, in1, a0)                    \
+    do {                                                        \
+        double x_, y_;                                          \
+        asm volatile(                                           \
+            "fld %[x], 0(%[in0]) \n"                            \
+            "fld %[y], 0(%[in1]) \n"                            \
+            "fmadd.d %[a0], %[x], %[y], %[a0] \n"               \
             : [ a0 ] "+f"(a0), [ x ] "=&f"(x_), [ y ] "=&f"(y_) \
             : [ in0 ] "r"(in0), [ in1 ] "r"(in1)                \
             : "memory");                                        \
@@ -175,24 +193,10 @@ SNRT_VEC_INLINE precision_t snrt_dot_result_precision(precision_t precision,
  *        dst = dst + src, in every lane.
  */
 SNRT_VEC_INLINE void snrt_dot_add(precision_t acc_precision, double* dst_p,
-                                double src) {
+                                  double src) {
     double dst = *dst_p;
-    switch (acc_precision) {
-        case FP64:
-            SNRT_DOT_ADD_ASM("fadd.d", dst, src);
-            break;
-        case FP32:
-            SNRT_DOT_ADD_ASM("vfadd.s", dst, src);
-            break;
-        case FP16:
-            SNRT_DOT_ADD_ASM("vfadd.h", dst, src);
-            break;
-        case FP8:
-            SNRT_DOT_ADD_ASM("vfadd.b", dst, src);
-            break;
-        default:
-            break;
-    }
+    SNRT_VEC_ASM_BY_PRECISION(acc_precision, SNRT_DOT_ADD_ASM, "fadd.d",
+                              "vfadd.s", "vfadd.h", "vfadd.b", dst, src);
     *dst_p = dst;
 }
 
@@ -202,23 +206,9 @@ SNRT_VEC_INLINE void snrt_dot_add(precision_t acc_precision, double* dst_p,
  * @param result Pointer to the destination, naturally aligned.
  */
 SNRT_VEC_INLINE void snrt_dot_store(precision_t precision, void* result,
-                                  double value) {
-    switch (precision) {
-        case FP64:
-            SNRT_DOT_STORE_ASM("fsd", value, result);
-            break;
-        case FP32:
-            SNRT_DOT_STORE_ASM("fsw", value, result);
-            break;
-        case FP16:
-            SNRT_DOT_STORE_ASM("fsh", value, result);
-            break;
-        case FP8:
-            SNRT_DOT_STORE_ASM("fsb", value, result);
-            break;
-        default:
-            break;
-    }
+                                    double value) {
+    SNRT_VEC_ASM_BY_PRECISION(precision, SNRT_DOT_STORE_ASM, "fsd", "fsw",
+                              "fsh", "fsb", value, result);
 }
 
 /**
@@ -230,7 +220,7 @@ SNRT_VEC_INLINE void snrt_dot_store(precision_t precision, void* result,
  *          lanes to FP32 lanes, and one more step finishes it.
  */
 SNRT_VEC_INLINE double snrt_dot_lanes(precision_t precision, snrt_acc_t acc,
-                                    double a0) {
+                                      double a0) {
     double d = 0.0, s = a0;
     if (precision == FP64) return a0;
     if (acc == SNRT_ACC_WIDE && precision == FP8) {
@@ -274,8 +264,8 @@ SNRT_VEC_INLINE void snrt_dot_loop(precision_t precision, snrt_acc_t acc,
                                    size_t words, double* a0_p, double* a1_p,
                                    double* a2_p, double* a3_p) {
     double a0 = *a0_p, a1 = *a1_p, a2 = *a2_p, a3 = *a3_p;
-    const size_t groups = words / 4;
-    const size_t rem = words % 4;
+    const size_t groups = words / SNRT_DOT_UNROLL;
+    const size_t rem = words % SNRT_DOT_UNROLL;
     if (precision == FP64) {
         if (groups > 0) SNRT_DOT_LOOP_GROUPS_FP64_ASM(groups, a0, a1, a2, a3);
         if (rem > 0) SNRT_DOT_LOOP_REST_FP64_ASM(rem, a0);
@@ -310,10 +300,12 @@ SNRT_VEC_INLINE void snrt_dot_loop(precision_t precision, snrt_acc_t acc,
  * @brief One word, without streaming: a0 = a0 + (in0 . in1) in the lanes.
  */
 SNRT_VEC_INLINE void snrt_dot_word(precision_t precision, snrt_acc_t acc,
-                                 const void* in0, const void* in1,
-                                 double* a0_p) {
+                                   const void* in0, const void* in1,
+                                   double* a0_p) {
     double a0 = *a0_p;
-    if (acc == SNRT_ACC_WIDE && precision == FP16) {
+    if (precision == FP64) {
+        SNRT_DOT_WORD_FP64_ASM(in0, in1, a0);
+    } else if (acc == SNRT_ACC_WIDE && precision == FP16) {
         SNRT_DOT_WORD_ASM("vfdotpex.s.h", in0, in1, a0);
     } else if (acc == SNRT_ACC_WIDE && precision == FP8) {
         SNRT_DOT_WORD_ASM("vfdotpex.h.b", in0, in1, a0);
@@ -327,35 +319,49 @@ SNRT_VEC_INLINE void snrt_dot_word(precision_t precision, snrt_acc_t acc,
     *a0_p = a0;
 }
 
+/**
+ * @brief Add the products of @p words words, @p stride_bytes apart, to the
+ *        accumulators: streamed with FREP, word by word into a0 without.
+ */
+SNRT_VEC_INLINE void snrt_dot_words(precision_t precision, snrt_acc_t acc,
+                                    const void* a, const void* b, size_t words,
+                                    size_t stride_bytes, double* a0_p,
+                                    double* a1_p, double* a2_p, double* a3_p) {
+#ifdef SNRT_SUPPORTS_FREP
+    snrt_vec_stream_init_2in(a, b, words, stride_bytes);
+    snrt_dot_loop(precision, acc, words, a0_p, a1_p, a2_p, a3_p);
+    snrt_vec_stream_deinit();
+#else
+    (void)a1_p, (void)a2_p, (void)a3_p;
+    for (size_t i = 0; i < words; ++i)
+        snrt_dot_word(precision, acc, (const uint8_t*)a + i * stride_bytes,
+                      (const uint8_t*)b + i * stride_bytes, a0_p);
+#endif
+}
+
+#undef SNRT_DOT_UNROLL
 #undef SNRT_DOT_LOOP_GROUPS_ASM
 #undef SNRT_DOT_LOOP_REST_ASM
 #undef SNRT_DOT_WORD_ASM
+#undef SNRT_DOT_WORD_FP64_ASM
 #undef SNRT_DOT_LOOP_GROUPS_FP64_ASM
 #undef SNRT_DOT_LOOP_REST_FP64_ASM
 #undef SNRT_DOT_ADD_ASM
 #undef SNRT_DOT_LANES_ASM
 #undef SNRT_DOT_STORE_ASM
 
-//==============================================================================
-// Public functions
-//==============================================================================
-
 /**
- * @brief Number of bytes of scratch memory that snrt_dot_l1() needs.
+ * @brief Dot product of one core's part, stored at @p result: @p words whole
+ *        words, @p stride_bytes apart, plus the partial word at @p tail_a and
+ *        @p tail_b if @p tail_bytes > 0.
+ * @details The partial word is loaded into zero-padded words
+ *          (snrt_vec_tail_load()): its padding lanes must add zero to the sum.
  */
-SNRT_VEC_INLINE size_t snrt_vec_reduce_scratch_bytes() {
-    return SNRT_VEC_COMPUTE_CORES * sizeof(uint64_t);
-}
-
-SNRT_VEC_INLINE bool snrt_dot_core_impl(const void* a, const void* b,
-                                        void* result, size_t n,
-                                        precision_t precision,
-                                        snrt_acc_t acc) {
-    if (!snrt_dot_supported(precision, acc)) return false;
-
-    const size_t words = n >> snrt_vec_lanes_log2(precision);
-    const size_t tail = n & (snrt_vec_lanes(precision) - 1);
-
+SNRT_VEC_INLINE void snrt_dot_slice(const void* a, const void* b, void* result,
+                                    size_t words, size_t stride_bytes,
+                                    const void* tail_a, const void* tail_b,
+                                    size_t tail_bytes, precision_t precision,
+                                    snrt_acc_t acc) {
     // Accumulator precision: the data, or the next wider one.
     const precision_t acc_precision =
         (acc == SNRT_ACC_WIDE) ? (precision == FP16 ? FP32 : FP16) : precision;
@@ -363,20 +369,14 @@ SNRT_VEC_INLINE bool snrt_dot_core_impl(const void* a, const void* b,
     // Zero is all-zero bits in every format.
     double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
 
-    // Whole words, streamed.
-    if (words > 0) {
-        snrt_vec_stream_init_2in(a, b, words, sizeof(uint64_t));
-        snrt_dot_loop(precision, acc, words, &a0, &a1, &a2, &a3);
-        snrt_vec_stream_deinit();
-    }
+    if (words > 0)
+        snrt_dot_words(precision, acc, a, b, words, stride_bytes, &a0, &a1, &a2,
+                       &a3);
 
-    // Remaining elements, through zero-padded words (their products are zero).
-    if (tail > 0) {
+    if (tail_bytes > 0) {
         uint64_t in0, in1;
-        const size_t bytes = tail * (size_t)precision;
-        const size_t offset = words * sizeof(uint64_t);
-        snrt_vec_tail_load(&in0, (const uint8_t*)a + offset, bytes);
-        snrt_vec_tail_load(&in1, (const uint8_t*)b + offset, bytes);
+        snrt_vec_tail_load(&in0, tail_a, tail_bytes);
+        snrt_vec_tail_load(&in1, tail_b, tail_bytes);
         snrt_dot_word(precision, acc, &in0, &in1, &a0);
     }
 
@@ -388,41 +388,6 @@ SNRT_VEC_INLINE bool snrt_dot_core_impl(const void* a, const void* b,
 
     snrt_dot_store(snrt_dot_result_precision(precision, acc), result, value);
     snrt_fpu_fence();
-    return true;
-}
-
-/**
- * @brief Dot product of two vectors in L1, on the calling core only.
- * @details result = sum of a[i] * b[i] for i in [0, n). Whole 64-bit words are
- *          processed by an SSR/FREP loop with four independent accumulators
- *          (FP64: fused multiply-add; FP32, FP16, FP8: vfmac; wide
- *          accumulation: vfdotpex). Elements that do not fill a whole word are
- *          processed through zero-padded temporary words, so no memory outside
- *          the n elements is read. The lanes and the accumulators are then
- *          combined.
- * @param a Pointer to the first element of the first vector.
- * @param b Pointer to the first element of the second vector.
- * @param result Pointer where the result is written: one element, naturally
- *               aligned, of precision snrt_dot_result_precision(). Only
- *               the bytes of that element are written.
- * @param n Number of elements (not bytes). n = 0 gives zero.
- * @param precision Element precision of a and b: FP64, FP32, FP16 or FP8.
- * @param acc Accumulation precision, see the table at the top of the file.
- * @return True if snrt_dot_supported(precision, acc); false otherwise,
- *         without accessing the buffers.
- * @pre a and b point into L1 (TCDM), are eight-byte aligned and cover n
- *      elements. result points into L1 and may be any natural alignment.
- * @pre SSR is disabled, and the calling core supports the selected
- *      instructions.
- * @note The current FP rounding mode is used. The sum order is described at
- *       the top of the file.
- * @note The FP pipeline is drained before returning, so the result is stored
- *       when the call returns.
- */
-SNRT_VEC_INLINE bool snrt_dot_core_l1(const void* a, const void* b,
-                                      void* result, size_t n,
-                                      precision_t precision, snrt_acc_t acc) {
-    return snrt_dot_core_impl(a, b, result, n, precision, acc);
 }
 
 /**
@@ -463,146 +428,128 @@ static_assert(SNRT_VEC_COMPUTE_CORES == 8,
               "the combine function is written for eight cores");
 
 /**
- * @brief Dot product of `words` whole words that are `stride_bytes` apart,
- *        plus an optional partial word, on the calling core.
- * @param a First word of the first vector's part.
- * @param b First word of the second vector's part.
- * @param result Where the result is written (see snrt_dot_core_l1()).
- * @param words Number of whole words (may be 0).
- * @param stride_bytes Distance in bytes between two consecutive words (a
- *        multiple of 8).
- * @param tail_a Start of the partial word of the first vector.
- * @param tail_b Start of the partial word of the second vector.
- * @param tail_bytes Bytes of the partial word that exist (0 to 7; 0 for none).
+ * @brief Implementation of every dot function, for core @p core of
+ *        2^@p cores_log2 (one core alone: 0, 0).
+ * @details Core c takes the words c, c + cores, ...
+ *          (snrt_vec_split_interleaved()); the partial word goes to
+ *          snrt_vec_tail_owner(). With @p padded, n is in words and there is
+ *          no partial word. On one core, the result is stored directly. On
+ *          several, each core stores its part in its slot of @p scratch; after
+ *          a barrier, core 0 adds them (snrt_dot_combine8()), and a second
+ *          barrier makes the result visible to every core. A core outside the
+ *          range (the DMA core) only takes part in the barriers.
+ * @note With constant core, cores_log2 and padded, the code folds.
  */
-SNRT_VEC_INLINE bool snrt_dot_strided_impl(
-    const void* a, const void* b, void* result, size_t words,
-    size_t stride_bytes, const void* tail_a, const void* tail_b,
-    size_t tail_bytes, precision_t precision, snrt_acc_t acc) {
+SNRT_VEC_INLINE bool snrt_dot_impl(const void* a, const void* b, void* result,
+                                   void* scratch, size_t n,
+                                   precision_t precision, snrt_acc_t acc,
+                                   size_t core, size_t cores_log2,
+                                   bool padded) {
     if (!snrt_dot_supported(precision, acc)) return false;
 
-    const precision_t acc_precision =
-        (acc == SNRT_ACC_WIDE) ? (precision == FP16 ? FP32 : FP16) : precision;
-
-    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-
-    if (words > 0) {
-        snrt_vec_stream_init_2in(a, b, words, stride_bytes);
-        snrt_dot_loop(precision, acc, words, &a0, &a1, &a2, &a3);
-        snrt_vec_stream_deinit();
-    }
-
-    if (tail_bytes > 0) {
-        uint64_t in0, in1;
-        snrt_vec_tail_load(&in0, tail_a, tail_bytes);
-        snrt_vec_tail_load(&in1, tail_b, tail_bytes);
-        snrt_dot_word(precision, acc, &in0, &in1, &a0);
-    }
-
-    snrt_dot_add(acc_precision, &a0, a1);
-    snrt_dot_add(acc_precision, &a2, a3);
-    snrt_dot_add(acc_precision, &a0, a2);
-    const double value = snrt_dot_lanes(precision, acc, a0);
-
-    snrt_dot_store(snrt_dot_result_precision(precision, acc), result, value);
-    snrt_fpu_fence();
-    return true;
-}
-
-SNRT_VEC_INLINE bool snrt_dot_multi_impl(const void* a, const void* b,
-                                            void* result, void* scratch,
-                                            size_t n, precision_t precision,
-                                            snrt_acc_t acc,
-                                            size_t cores_log2) {
-    if (!snrt_dot_supported(precision, acc)) return false;
-    if (cores_log2 != 0 && cores_log2 != 3) return false;
-
-    const precision_t result_precision =
-        snrt_dot_result_precision(precision, acc);
-    const size_t lanes = snrt_vec_lanes(precision);
-    const size_t cores = (size_t)1 << cores_log2;
-    const size_t core = snrt_vec_core_idx();
+    const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
+    const size_t words = padded ? n : n >> lanes_log2;
+    const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
+    const bool multi = cores_log2 != 0;
     uint64_t* slots = (uint64_t*)scratch;
 
-    // One core: contiguous, no split.
-    if (cores_log2 == 0) {
-        if (core == 0) snrt_dot_core_impl(a, b, result, n, precision, acc);
-        snrt_cluster_hw_barrier();
-        return true;
-    }
-
-    if (core < cores) {
-        const size_t words = n >> snrt_vec_lanes_log2(precision);
-        const size_t tail_elems = n & (lanes - 1);
-        // The words core, core + cores, ... that are below `words`.
+    if (core < ((size_t)1 << cores_log2)) {
+        // Words core, core + cores, ... below `words`.
         const size_t count =
             snrt_vec_split_interleaved(words, core, cores_log2);
-        // The partial word has the index `words`: its owner is the core whose
-        // turn it is.
-        const size_t owner = snrt_vec_tail_owner(words, cores_log2);
         const size_t tail_bytes =
-            core == owner ? tail_elems * (size_t)precision : 0;
+            tail > 0 && snrt_vec_tail_owner(words, cores_log2) == core
+                ? tail * (size_t)precision
+                : 0;
         const size_t tail_offset = words * sizeof(uint64_t);
-
-        ((volatile uint32_t*)&slots[core])[0] = 0;
-        ((volatile uint32_t*)&slots[core])[1] = 0;
-        snrt_dot_strided_impl(
-            (const uint8_t*)a + core * sizeof(uint64_t),
-            (const uint8_t*)b + core * sizeof(uint64_t), &slots[core], count,
-            cores * sizeof(uint64_t), (const uint8_t*)a + tail_offset,
+        const size_t offset = core * sizeof(uint64_t);
+        void* out = result;
+        if (multi) {
+            // The combine adds whole words lane by lane: zero the slot first.
+            ((volatile uint32_t*)&slots[core])[0] = 0;
+            ((volatile uint32_t*)&slots[core])[1] = 0;
+            out = &slots[core];
+        }
+        snrt_dot_slice(
+            (const uint8_t*)a + offset, (const uint8_t*)b + offset, out, count,
+            sizeof(uint64_t) << cores_log2, (const uint8_t*)a + tail_offset,
             (const uint8_t*)b + tail_offset, tail_bytes, precision, acc);
     }
-    snrt_cluster_hw_barrier();
+    if (!multi) return true;
 
-    if (core == 0) snrt_dot_combine8(slots, result_precision, result);
+    snrt_cluster_hw_barrier();
+    if (core == 0)
+        snrt_dot_combine8(slots, snrt_dot_result_precision(precision, acc),
+                          result);
     snrt_cluster_hw_barrier();
     return true;
 }
 
 /**
- * @brief The multicore dot product of snrt_dot_multi_impl() for vectors
- *        that are a whole number of 64-bit words: no partial word.
- * @details The length is given in words, so there is no split of the length
- *          into words and a remainder, and no code for a partial word. The
- *          precision and the mode are arguments as in the other function.
+ * @brief Implementation of the _auto functions: snrt_dot_impl() on eight cores
+ *        if @p multi, else on core 0 alone followed by a barrier, so that the
+ *        result is visible to every core as with eight cores.
  */
-SNRT_VEC_INLINE bool snrt_dot_padded_multi_impl(
-    const void* a, const void* b, void* result, void* scratch, size_t words,
-    precision_t precision, snrt_acc_t acc, size_t cores_log2) {
-    if (!snrt_dot_supported(precision, acc)) return false;
-    if (cores_log2 != 0 && cores_log2 != 3) return false;
-
-    const precision_t result_precision =
-        snrt_dot_result_precision(precision, acc);
-    const size_t cores = (size_t)1 << cores_log2;
+SNRT_VEC_INLINE bool snrt_dot_auto_run(const void* a, const void* b,
+                                       void* result, void* scratch, size_t n,
+                                       precision_t precision, snrt_acc_t acc,
+                                       bool multi, bool padded) {
     const size_t core = snrt_vec_core_idx();
-    uint64_t* slots = (uint64_t*)scratch;
-
-    if (cores_log2 == 0) {
-        if (core == 0)
-            snrt_dot_strided_impl(a, b, result, words, sizeof(uint64_t), a, b,
-                                  0, precision, acc);
-        snrt_cluster_hw_barrier();
-        return true;
-    }
-
-    if (core < cores) {
-        const size_t count =
-            snrt_vec_split_interleaved(words, core, cores_log2);
-        ((volatile uint32_t*)&slots[core])[0] = 0;
-        ((volatile uint32_t*)&slots[core])[1] = 0;
-        snrt_dot_strided_impl((const uint8_t*)a + core * sizeof(uint64_t),
-                              (const uint8_t*)b + core * sizeof(uint64_t),
-                              &slots[core], count, cores * sizeof(uint64_t), a,
-                              b, 0, precision, acc);
-    }
-    snrt_cluster_hw_barrier();
-
-    if (core == 0) snrt_dot_combine8(slots, result_precision, result);
+    if (multi)
+        return snrt_dot_impl(a, b, result, scratch, n, precision, acc, core,
+                             SNRT_VEC_COMPUTE_CORES_LOG2, padded);
+    // Unsupported: every core returns before the barrier, as with eight cores.
+    if (!snrt_dot_supported(precision, acc)) return false;
+    if (core == 0)
+        snrt_dot_impl(a, b, result, scratch, n, precision, acc, 0, 0, padded);
     snrt_cluster_hw_barrier();
     return true;
 }
 
+//==============================================================================
+// Public functions
+//==============================================================================
+
+/**
+ * @brief Number of bytes of scratch memory that snrt_dot_l1() needs.
+ */
+SNRT_VEC_INLINE size_t snrt_vec_reduce_scratch_bytes() {
+    return SNRT_VEC_COMPUTE_CORES * sizeof(uint64_t);
+}
+
+/**
+ * @brief Dot product of two vectors in L1, on the calling core only.
+ * @details result = sum of a[i] * b[i] for i in [0, n). Whole 64-bit words are
+ *          processed by an SSR/FREP loop with four independent accumulators
+ *          (FP64: fused multiply-add; FP32, FP16, FP8: vfmac; wide
+ *          accumulation: vfdotpex). Elements that do not fill a whole word are
+ *          processed through zero-padded temporary words, so no memory outside
+ *          the n elements is read. The lanes and the accumulators are then
+ *          combined.
+ * @param a Pointer to the first element of the first vector.
+ * @param b Pointer to the first element of the second vector.
+ * @param result Pointer where the result is written: one element, naturally
+ *               aligned, of precision snrt_dot_result_precision(). Only
+ *               the bytes of that element are written.
+ * @param n Number of elements (not bytes). n = 0 gives zero.
+ * @param precision Element precision of a and b: FP64, FP32, FP16 or FP8.
+ * @param acc Accumulation precision, see the table at the top of the file.
+ * @return True if snrt_dot_supported(precision, acc); false otherwise,
+ *         without accessing the buffers.
+ * @pre a and b point into L1 (TCDM), are eight-byte aligned and cover n
+ *      elements. result points into L1 and may be any natural alignment.
+ * @pre SSR is disabled, and the calling core supports the selected
+ *      instructions.
+ * @note The current FP rounding mode is used. The sum order is described at
+ *       the top of the file.
+ * @note The FP pipeline is drained before returning, so the result is stored
+ *       when the call returns.
+ */
+SNRT_VEC_INLINE bool snrt_dot_core_l1(const void* a, const void* b,
+                                      void* result, size_t n,
+                                      precision_t precision, snrt_acc_t acc) {
+    return snrt_dot_impl(a, b, result, NULL, n, precision, acc, 0, 0, false);
+}
 
 /**
  * @brief Dot product of two vectors in L1, across the eight compute cores of
@@ -632,8 +579,9 @@ SNRT_VEC_INLINE bool snrt_dot_padded_multi_impl(
 SNRT_VEC_INLINE bool snrt_dot_l1(const void* a, const void* b, void* result,
                                  void* scratch, size_t n, precision_t precision,
                                  snrt_acc_t acc) {
-    return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc,
-                               SNRT_VEC_COMPUTE_CORES_LOG2);
+    return snrt_dot_impl(a, b, result, scratch, n, precision, acc,
+                         snrt_vec_core_idx(), SNRT_VEC_COMPUTE_CORES_LOG2,
+                         false);
 }
 
 /**
@@ -643,10 +591,9 @@ SNRT_VEC_INLINE bool snrt_dot_l1(const void* a, const void* b, void* result,
 SNRT_VEC_INLINE bool snrt_dot_auto_l1(const void* a, const void* b,
                                       void* result, void* scratch, size_t n,
                                       precision_t precision, snrt_acc_t acc) {
-    if (snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, false))
-        return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc,
-                                   SNRT_VEC_COMPUTE_CORES_LOG2);
-    return snrt_dot_multi_impl(a, b, result, scratch, n, precision, acc, 0);
+    return snrt_dot_auto_run(
+        a, b, result, scratch, n, precision, acc,
+        snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, false), false);
 }
 
 /**
@@ -657,8 +604,7 @@ SNRT_VEC_INLINE bool snrt_dot_padded_core_l1(const void* a, const void* b,
                                              void* result, size_t n,
                                              precision_t precision,
                                              snrt_acc_t acc) {
-    return snrt_dot_strided_impl(a, b, result, n, sizeof(uint64_t), a, b, 0,
-                                 precision, acc);
+    return snrt_dot_impl(a, b, result, NULL, n, precision, acc, 0, 0, true);
 }
 
 /**
@@ -668,8 +614,9 @@ SNRT_VEC_INLINE bool snrt_dot_padded_l1(const void* a, const void* b,
                                         void* result, void* scratch, size_t n,
                                         precision_t precision,
                                         snrt_acc_t acc) {
-    return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision, acc,
-                                      SNRT_VEC_COMPUTE_CORES_LOG2);
+    return snrt_dot_impl(a, b, result, scratch, n, precision, acc,
+                         snrt_vec_core_idx(), SNRT_VEC_COMPUTE_CORES_LOG2,
+                         true);
 }
 
 /**
@@ -679,9 +626,7 @@ SNRT_VEC_INLINE bool snrt_dot_padded_auto_l1(const void* a, const void* b,
                                              void* result, void* scratch,
                                              size_t n, precision_t precision,
                                              snrt_acc_t acc) {
-    if (snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, true))
-        return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision,
-                                          acc, SNRT_VEC_COMPUTE_CORES_LOG2);
-    return snrt_dot_padded_multi_impl(a, b, result, scratch, n, precision, acc,
-                                      0);
+    return snrt_dot_auto_run(
+        a, b, result, scratch, n, precision, acc,
+        snrt_vec_use_multicore(SNRT_VEC_COST_DOT, n, precision, true), true);
 }
