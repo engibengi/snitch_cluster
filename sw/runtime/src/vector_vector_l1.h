@@ -875,6 +875,7 @@ SNRT_VEC_INLINE void snrt_vv_axpy_words(precision_t precision, const void* x,
 #undef SNRT_VV_AXPY_WORD_ASM
 #undef SNRT_VV_AXPY_WORD_FP64_ASM
 #undef SNRT_VV_AXPY_BY_PACKED_PRECISION
+#undef SNRT_VV_AXPY_UNROLL
 
 /**
  * @brief Implementation of the axpy functions, split as in snrt_vv_impl().
