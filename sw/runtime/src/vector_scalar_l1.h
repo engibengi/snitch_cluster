@@ -30,8 +30,6 @@
 
 #pragma once
 
-#include <string.h>
-
 #include "snitch_cluster_cfg.h"
 #include "vector_common.h"
 

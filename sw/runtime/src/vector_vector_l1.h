@@ -31,8 +31,6 @@
 
 #pragma once
 
-#include <string.h>
-
 #include "snitch_cluster_cfg.h"
 #include "vector_common.h"
 #include "vector_scalar_l1.h"  // snrt_vs_load, to load the scalar of axpy
