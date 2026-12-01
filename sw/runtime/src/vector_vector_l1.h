@@ -723,14 +723,14 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 // stream in and out of one register. FP64 has fmadd.d, with three separate
 // operands.
 //
-// Each add depends on its multiply: the packed loop issues SNRT_AXPY_UNROLL
+// Each add depends on its multiply: the packed loop issues SNRT_VV_AXPY_UNROLL
 // multiplies into separate temporaries, then their adds, to hide the FPU
-// latency. SNRT_AXPY_UNROLL must match the instructions of
-// SNRT_AXPY_LOOP_GROUPS_ASM.
-#define SNRT_AXPY_UNROLL 4
+// latency. SNRT_VV_AXPY_UNROLL must match the instructions of
+// SNRT_VV_AXPY_LOOP_GROUPS_ASM.
+#define SNRT_VV_AXPY_UNROLL 4
 
 // FP64: ft2 = ft0 * scalar + ft1, one fused instruction per word. words > 0.
-#define SNRT_AXPY_LOOP_FP64_ASM(words, scalar)         \
+#define SNRT_VV_AXPY_LOOP_FP64_ASM(words, scalar)      \
     asm volatile(                                      \
         "frep.o %[n_frep], 1, 0, 0 \n"                 \
         "fmadd.d ft2, ft0, %[s], ft1 \n"               \
@@ -738,9 +738,9 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
         : [ n_frep ] "r"(words - 1), [ s ] "f"(scalar) \
         : "ft0", "ft1", "ft2", "memory")
 
-// Packed: ft2 = ft0 * scalar + ft1, SNRT_AXPY_UNROLL words per iteration
+// Packed: ft2 = ft0 * scalar + ft1, SNRT_VV_AXPY_UNROLL words per iteration
 // through the temporaries ft3 to ft6, groups iterations. groups > 0.
-#define SNRT_AXPY_LOOP_GROUPS_ASM(mul, add, groups, scalar)          \
+#define SNRT_VV_AXPY_LOOP_GROUPS_ASM(mul, add, groups, scalar)       \
     asm volatile(                                                    \
         "frep.o %[n_frep], 8, 0, 0 \n"                               \
         mul " ft3, ft0, %[s] \n"                                     \
@@ -756,17 +756,17 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
         : "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "memory")
 
 // Packed: one word per iteration, for the words after the last group. rem > 0.
-#define SNRT_AXPY_LOOP_REST_ASM(mul, add, rem, scalar) \
-    asm volatile(                                      \
-        "frep.o %[n_frep], 2, 0, 0 \n"                 \
-        mul " ft3, ft0, %[s] \n"                       \
-        add " ft2, ft3, ft1 \n"                        \
-        :                                              \
-        : [ n_frep ] "r"(rem - 1), [ s ] "f"(scalar)   \
+#define SNRT_VV_AXPY_LOOP_REST_ASM(mul, add, rem, scalar) \
+    asm volatile(                                         \
+        "frep.o %[n_frep], 2, 0, 0 \n"                    \
+        mul " ft3, ft0, %[s] \n"                          \
+        add " ft2, ft3, ft1 \n"                           \
+        :                                                 \
+        : [ n_frep ] "r"(rem - 1), [ s ] "f"(scalar)      \
         : "ft0", "ft1", "ft2", "ft3", "memory")
 
 // One word, without streaming: out = scalar * in0 + in1.
-#define SNRT_AXPY_WORD_ASM(mul, add, in0, in1, out, scalar)         \
+#define SNRT_VV_AXPY_WORD_ASM(mul, add, in0, in1, out, scalar)      \
     do {                                                            \
         double x_, y_, t_, o_;                                      \
         asm volatile(                                               \
@@ -783,7 +783,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
     } while (0)
 
 // The same, in FP64 (a fused multiply-add).
-#define SNRT_AXPY_WORD_FP64_ASM(in0, in1, out, scalar)              \
+#define SNRT_VV_AXPY_WORD_FP64_ASM(in0, in1, out, scalar)           \
     do {                                                            \
         double x_, y_, o_;                                          \
         asm volatile(                                               \
@@ -799,19 +799,19 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 
 // Expands ASM(mul, add, ...) with the (multiply, add) instructions of the
 // packed precision `precision`, followed by the other arguments.
-#define SNRT_AXPY_BY_PACKED_PRECISION(precision, ASM, ...) \
-    switch (precision) {                                   \
-        case FP32:                                         \
-            ASM("vfmul.r.s", "vfadd.s", __VA_ARGS__);      \
-            break;                                         \
-        case FP16:                                         \
-            ASM("vfmul.r.h", "vfadd.h", __VA_ARGS__);      \
-            break;                                         \
-        case FP8:                                          \
-            ASM("vfmul.r.b", "vfadd.b", __VA_ARGS__);      \
-            break;                                         \
-        default:                                           \
-            break;                                         \
+#define SNRT_VV_AXPY_BY_PACKED_PRECISION(precision, ASM, ...) \
+    switch (precision) {                                      \
+        case FP32:                                            \
+            ASM("vfmul.r.s", "vfadd.s", __VA_ARGS__);         \
+            break;                                            \
+        case FP16:                                            \
+            ASM("vfmul.r.h", "vfadd.h", __VA_ARGS__);         \
+            break;                                            \
+        case FP8:                                             \
+            ASM("vfmul.r.b", "vfadd.b", __VA_ARGS__);         \
+            break;                                            \
+        default:                                              \
+            break;                                            \
     }
 
 /**
@@ -822,17 +822,17 @@ SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
 SNRT_VEC_INLINE void snrt_vv_axpy_loop(precision_t precision, size_t words,
                                        double scalar) {
     if (precision == FP64) {
-        SNRT_AXPY_LOOP_FP64_ASM(words, scalar);
+        SNRT_VV_AXPY_LOOP_FP64_ASM(words, scalar);
         return;
     }
-    const size_t groups = words / SNRT_AXPY_UNROLL;
-    const size_t rem = words % SNRT_AXPY_UNROLL;
+    const size_t groups = words / SNRT_VV_AXPY_UNROLL;
+    const size_t rem = words % SNRT_VV_AXPY_UNROLL;
     if (groups > 0)
-        SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_LOOP_GROUPS_ASM,
-                                      groups, scalar);
+        SNRT_VV_AXPY_BY_PACKED_PRECISION(
+            precision, SNRT_VV_AXPY_LOOP_GROUPS_ASM, groups, scalar);
     if (rem > 0)
-        SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_LOOP_REST_ASM, rem,
-                                      scalar);
+        SNRT_VV_AXPY_BY_PACKED_PRECISION(precision, SNRT_VV_AXPY_LOOP_REST_ASM,
+                                         rem, scalar);
 }
 
 /**
@@ -843,11 +843,11 @@ SNRT_VEC_INLINE void snrt_vv_axpy_word(precision_t precision, const void* in0,
                                        const void* in1, void* out,
                                        double scalar) {
     if (precision == FP64) {
-        SNRT_AXPY_WORD_FP64_ASM(in0, in1, out, scalar);
+        SNRT_VV_AXPY_WORD_FP64_ASM(in0, in1, out, scalar);
         return;
     }
-    SNRT_AXPY_BY_PACKED_PRECISION(precision, SNRT_AXPY_WORD_ASM, in0, in1, out,
-                                  scalar);
+    SNRT_VV_AXPY_BY_PACKED_PRECISION(precision, SNRT_VV_AXPY_WORD_ASM, in0, in1,
+                                     out, scalar);
 }
 
 /**
@@ -869,12 +869,12 @@ SNRT_VEC_INLINE void snrt_vv_axpy_words(precision_t precision, const void* x,
 #endif
 }
 
-#undef SNRT_AXPY_LOOP_FP64_ASM
-#undef SNRT_AXPY_LOOP_GROUPS_ASM
-#undef SNRT_AXPY_LOOP_REST_ASM
-#undef SNRT_AXPY_WORD_ASM
-#undef SNRT_AXPY_WORD_FP64_ASM
-#undef SNRT_AXPY_BY_PACKED_PRECISION
+#undef SNRT_VV_AXPY_LOOP_FP64_ASM
+#undef SNRT_VV_AXPY_LOOP_GROUPS_ASM
+#undef SNRT_VV_AXPY_LOOP_REST_ASM
+#undef SNRT_VV_AXPY_WORD_ASM
+#undef SNRT_VV_AXPY_WORD_FP64_ASM
+#undef SNRT_VV_AXPY_BY_PACKED_PRECISION
 
 /**
  * @brief Implementation of the axpy functions, split as in snrt_vv_impl().
