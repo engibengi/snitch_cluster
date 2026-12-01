@@ -41,8 +41,8 @@
 //            they should follow the smaller of lib1 and lib8 (pad1 and pad8),
 //            plus the cost of the choice.
 //   pad1, pad8: the caller-padded library functions on one core and on eight
-//            (the length is given in words, the partial last word of the tail
-//            rows counts as a word, and no tail code runs). Compare pad1 with
+//            (the partial last word of the tail rows is computed whole, and
+//            no tail code runs). Compare pad1 with
 //            lib1 and pad8 with lib8 on the tail rows: that is the gain.
 // A call is a separate non-inlined function in all columns, so the call
 // overhead is the same in all of them. Each cell is the mean of REPS calls
@@ -247,13 +247,13 @@ __attribute__((noinline)) static void lib8(const uint8_t* a, const uint8_t* b,
     LAT_MULTI(a, b, c, s, n, P);
 }
 
-// The caller-padded functions, one core and eight: `words` is a number of
-// WORDS (a partial last word is counted as a whole one: the buffers have room).
+// The caller-padded functions, one core and eight (the buffers have room for a
+// partial last word).
 template <precision_t P, op_t OP>
 __attribute__((noinline)) static void pad1(const uint8_t* a, const uint8_t* b,
                                            uint8_t* c, const void* s,
-                                           size_t words) {
-    LAT_PCORE(a, b, c, s, words, P);
+                                           size_t n) {
+    LAT_PCORE(a, b, c, s, n, P);
 }
 
 // The automatic functions (one core below the threshold, eight above), general
@@ -268,15 +268,15 @@ __attribute__((noinline)) static void autoG(const uint8_t* a, const uint8_t* b,
 template <precision_t P, op_t OP>
 __attribute__((noinline)) static void autoP(const uint8_t* a, const uint8_t* b,
                                             uint8_t* c, const void* s,
-                                            size_t words) {
-    LAT_PAUTO(a, b, c, s, words, P);
+                                            size_t n) {
+    LAT_PAUTO(a, b, c, s, n, P);
 }
 
 template <precision_t P, op_t OP>
 __attribute__((noinline)) static void pad8(const uint8_t* a, const uint8_t* b,
                                            uint8_t* c, const void* s,
-                                           size_t words) {
-    LAT_PMULTI(a, b, c, s, words, P);
+                                           size_t n) {
+    LAT_PMULTI(a, b, c, s, n, P);
 }
 
 //------------------------------------------------------------------------------
@@ -418,8 +418,8 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
         volatile precision_t pv = P;  // not a constant to the compiler
         const precision_t prun = pv;
 
-        // Whole words, or the padded word count when there is a partial word:
-        // the hand-written functions have no tail code, like the padded ones.
+        // Whole words, the partial word counted as one: the hand-written
+        // functions have no tail code.
         const size_t pwords = words + (tail ? 1 : 0);
 
         unsigned t_lib1 = 0, t_libR = 0, t_hand1 = 0;
@@ -429,17 +429,16 @@ static void table(const char* pname, const char* opname, const uint8_t* a,
             t_hand1 = time_single([&] { hand1<P, OP>(a, b, c, s, pwords); });
         }
         snrt_cluster_hw_barrier();
-        // The padded functions: the partial last word counts as a word.
         unsigned t_pad1 = 0;
         if (core0)
-            t_pad1 = time_single([&] { pad1<P, OP>(a, b, c, s, pwords); });
+            t_pad1 = time_single([&] { pad1<P, OP>(a, b, c, s, n); });
         snrt_cluster_hw_barrier();
         const unsigned t_pad8 =
-            time_multi([&] { pad8<P, OP>(a, b, c, s, pwords); });
+            time_multi([&] { pad8<P, OP>(a, b, c, s, n); });
         const unsigned t_auto =
             time_multi([&] { autoG<P, OP>(a, b, c, s, n); });
         const unsigned t_pauto =
-            time_multi([&] { autoP<P, OP>(a, b, c, s, pwords); });
+            time_multi([&] { autoP<P, OP>(a, b, c, s, n); });
         const unsigned t_lib8 =
             time_multi([&] { lib8<P, OP>(a, b, c, s, n); });
         const unsigned t_h8c =
@@ -488,7 +487,7 @@ static void table_cold(const char* pname, const char* opname, const uint8_t* a,
             t_hand1 = time_single_cold<KIND>(
                 [&] { hand1<P, OP>(a, b, c, s, pwords); });
             t_pad1 = time_single_cold<KIND>(
-                [&] { pad1<P, OP>(a, b, c, s, pwords); });
+                [&] { pad1<P, OP>(a, b, c, s, n); });
         }
         snrt_cluster_hw_barrier();
         const unsigned t_lib8 =
@@ -496,11 +495,11 @@ static void table_cold(const char* pname, const char* opname, const uint8_t* a,
         const unsigned t_h8i =
             time_multi_cold<KIND>([&] { hand8i<P, OP>(a, b, c, s, pwords); });
         const unsigned t_pad8 =
-            time_multi_cold<KIND>([&] { pad8<P, OP>(a, b, c, s, pwords); });
+            time_multi_cold<KIND>([&] { pad8<P, OP>(a, b, c, s, n); });
         const unsigned t_auto =
             time_multi_cold<KIND>([&] { autoG<P, OP>(a, b, c, s, n); });
         const unsigned t_pauto =
-            time_multi_cold<KIND>([&] { autoP<P, OP>(a, b, c, s, pwords); });
+            time_multi_cold<KIND>([&] { autoP<P, OP>(a, b, c, s, n); });
         if (core0) {
             printf("  %5u %4u  %5u  %5u  %5u", words, tail, t_lib1, t_hand1,
                    t_pad1);

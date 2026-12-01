@@ -100,28 +100,26 @@ static unsigned run_positions(int run, size_t n, size_t lanes, size_t cores,
 enum { MODE_ONE, MODE_EIGHT, MODE_AUTO };
 static const char* const mode_names[3] = {"one core", "eight cores", "auto"};
 
-// One call in a mode: the general function (n elements) or the padded one
-// (`words` words).
+// One call in a mode: the general function or the padded one.
 template <precision_t P, snrt_acc_t M>
 static inline void dot_call(unsigned mode, bool padded, uint8_t* a, uint8_t* b,
-                            void* scratch, uint8_t* res, size_t n,
-                            size_t words) {
+                            void* scratch, uint8_t* res, size_t n) {
     if (mode == MODE_ONE) {
         if (snrt_cluster_core_idx() == 0) {
             if (padded)
-                snrt_dot_padded_core_l1(a, b, res, words, P, M);
+                snrt_dot_padded_core_l1(a, b, res, n, P, M);
             else
                 snrt_dot_core_l1(a, b, res, n, P, M);
         }
         snrt_cluster_hw_barrier();
     } else if (mode == MODE_EIGHT) {
         if (padded)
-            snrt_dot_padded_l1(a, b, res, scratch, words, P, M);
+            snrt_dot_padded_l1(a, b, res, scratch, n, P, M);
         else
             snrt_dot_l1(a, b, res, scratch, n, P, M);
     } else {
         if (padded)
-            snrt_dot_padded_auto_l1(a, b, res, scratch, words, P, M);
+            snrt_dot_padded_auto_l1(a, b, res, scratch, n, P, M);
         else
             snrt_dot_auto_l1(a, b, res, scratch, n, P, M);
     }
@@ -158,8 +156,8 @@ __attribute__((noinline)) static unsigned check_one(
         }
         // The same data through the padded function as well: variant 1 when
         // the vector is a whole number of words (already padded), variant 2
-        // when it has a partial word, passed the way a caller pads it (one
-        // word more; the elements after the vector are zero in the buffer).
+        // when it has a partial word, in a buffer the caller has padded (the
+        // elements after the vector are zero).
         for (int variant = 0; variant < 3; ++variant) {
             if (variant == 1 && n % lanes) continue;
             if (variant == 2 && n % lanes == 0) continue;
@@ -172,8 +170,7 @@ __attribute__((noinline)) static unsigned check_one(
             const char* vname = variant == 1   ? " (padded)"
                                 : variant == 2 ? " (padded, caller-padded)"
                                                : "";
-            dot_call<P, M>(mode, variant != 0, a, b, scratch, res, n,
-                           n / lanes + (variant == 2 ? 1 : 0));
+            dot_call<P, M>(mode, variant != 0, a, b, scratch, res, n);
 
             if (compute) {
                 const uint64_t want = encode(rp, count);

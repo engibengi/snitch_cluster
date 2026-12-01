@@ -8,8 +8,8 @@
  *          - snrt_dot_auto_l1: on core 0 alone or on the eight cores, chosen
  *            by the length (snrt_vec_min_words_multicore());
  *          - snrt_dot_padded_core_l1, _padded_l1 and _padded_auto_l1: the
- *            same, with n in words, for buffers the caller has padded to whole
- *            words, the padding being zero in at least one vector.
+ *            same, for buffers the caller has padded to whole words, the
+ *            padding being zero in at least one vector.
  *
  *          Common rules:
  *          - a and b are in L1 and eight-byte aligned; result is naturally
@@ -412,12 +412,12 @@ static_assert(SNRT_VEC_COMPUTE_CORES == 8,
  *        2^@p cores_log2 (one core alone: 0, 0).
  * @details Core c takes the words c, c + cores, ...
  *          (snrt_vec_split_interleaved()); the partial word goes to
- *          snrt_vec_tail_owner(). With @p padded, n is in words and there is
- *          no partial word. On one core, the result is stored directly. On
- *          several, each core stores its part in its slot of @p scratch; after
- *          a barrier, core 0 adds them (snrt_dot_combine8()), and a second
- *          barrier makes the result visible to every core. A core outside the
- *          range (the DMA core) only takes part in the barriers.
+ *          snrt_vec_tail_owner(). With @p padded, the partial word is computed
+ *          whole, as a full word. On one core, the result is stored directly.
+ *          On several, each core stores its part in its slot of @p scratch;
+ *          after a barrier, core 0 adds them (snrt_dot_combine8()), and a
+ *          second barrier makes the result visible to every core. A core
+ *          outside the range (the DMA core) only takes part in the barriers.
  * @note With constant core, cores_log2 and padded, the code folds.
  */
 SNRT_VEC_INLINE bool snrt_dot_impl(const void* a, const void* b, void* result,
@@ -428,7 +428,8 @@ SNRT_VEC_INLINE bool snrt_dot_impl(const void* a, const void* b, void* result,
     if (!snrt_dot_supported(precision, acc)) return false;
 
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
-    const size_t words = padded ? n : n >> lanes_log2;
+    const size_t words =
+        (n + (padded ? ((size_t)1 << lanes_log2) - 1 : 0)) >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
     const bool multi = cores_log2 != 0;
     uint64_t* slots = (uint64_t*)scratch;
@@ -541,7 +542,7 @@ SNRT_VEC_INLINE bool snrt_dot_auto_l1(const void* a, const void* b,
 }
 
 /**
- * @brief Like snrt_dot_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_dot_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_dot_padded_core_l1(const void* a, const void* b,
                                              void* result, size_t n,
@@ -563,7 +564,7 @@ SNRT_VEC_INLINE bool snrt_dot_padded_l1(const void* a, const void* b,
 }
 
 /**
- * @brief Like snrt_dot_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_dot_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_dot_padded_auto_l1(const void* a, const void* b,
                                              void* result, void* scratch,

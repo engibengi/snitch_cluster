@@ -8,5 +8,5 @@
 #define TEST_CLASS SNRT_VEC_COST_DIV
 #define G_MULTI(a, b, c, n, p) snrt_vv_div_l1(a, b, c, n, p)
 #define A_AUTO(a, b, c, n, p) snrt_vv_div_auto_l1(a, b, c, n, p)
-#define PA_AUTO(a, b, c, w, p) snrt_vv_div_padded_auto_l1(a, b, c, w, p)
+#define PA_AUTO(a, b, c, n, p) snrt_vv_div_padded_auto_l1(a, b, c, n, p)
 #include "auto_test_common.h"

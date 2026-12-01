@@ -6,7 +6,7 @@
 //   TEST_CLASS       the snrt_vec_cost_class_t of the operation
 //   G_MULTI(a,b,c,n,p)   reference: the general eight-core function
 //   A_AUTO(a,b,c,n,p)    the general automatic function (n elements)
-//   PA_AUTO(a,b,c,w,p)   the padded automatic function (w WORDS)
+//   PA_AUTO(a,b,c,n,p)   the padded automatic function
 // where b is the second vector (or the scalar, in its first element).
 //
 // Every compute core calls every function with the same arguments. The result
@@ -63,7 +63,7 @@ static void clear(uint8_t* p) {
 // Not inlined: the precision is a run-time value here (the library code of
 // every precision is inlined in this function).
 __attribute__((noinline)) static void run_case(precision_t prec, unsigned n,
-                                               unsigned w, bool padded) {
+                                               bool padded) {
     const bool compute = snrt_is_compute_core();
     if (snrt_cluster_core_idx() == 0) {
         clear(bref);
@@ -76,7 +76,7 @@ __attribute__((noinline)) static void run_case(precision_t prec, unsigned n,
     snrt_cluster_hw_barrier();
     if (compute) {
         if (padded) {
-            PA_AUTO(ba, bb, bout, w, prec);
+            PA_AUTO(ba, bb, bout, n, prec);
         } else {
             A_AUTO(ba, bb, bout, n, prec);
         }
@@ -90,9 +90,7 @@ static void check(unsigned pi, unsigned n, unsigned w, bool padded,
     const unsigned bytes = n * (unsigned)precs[pi];
     const unsigned limit = padded ? w * 8 : bytes;  // nothing is written after
     const unsigned path =
-        snrt_vec_use_multicore(TEST_CLASS, padded ? w : n, precs[pi], padded)
-            ? 1
-            : 0;
+        snrt_vec_use_multicore(TEST_CLASS, n, precs[pi], padded) ? 1 : 0;
     const unsigned data = (n % lanes) ? 1 : 0;
     unsigned bad = 0;
     for (unsigned i = 0; i < bytes; ++i)
@@ -144,7 +142,7 @@ int main() {
                 const unsigned n = w * lanes + partial;  // elements
                 const unsigned pw = w + (partial ? 1 : 0);  // padded words
                 for (unsigned padded = 0; padded < 2; ++padded) {
-                    run_case(precs[pi], n, pw, padded);
+                    run_case(precs[pi], n, padded);
                     if (core == 0)
                         check(pi, n, pw, padded,
                               padded ? "padded auto" : "general auto");
@@ -167,7 +165,7 @@ int main() {
             snrt_cluster_hw_barrier();
             if (compute) {
                 if (padded) {
-                    PA_AUTO(ba, bb, bout, pw, FP32);
+                    PA_AUTO(ba, bb, bout, n, FP32);
                 } else {
                     A_AUTO(ba, bb, bout, n, FP32);
                 }

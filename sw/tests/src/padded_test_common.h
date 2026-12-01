@@ -5,7 +5,7 @@
 //   TEST_SKIP_FP8      1 if the operation does not exist in FP8 (division)
 //   G_CORE(a,b,c,n,p)  call of the general one-core function (n elements)
 //   G_MULTI(...)       call of the general eight-core function
-//   P_CORE(a,b,c,w,p)  call of the padded one-core function (w WORDS)
+//   P_CORE(a,b,c,n,p)  call of the padded one-core function
 //   P_MULTI(...)       call of the padded eight-core function
 // where b is the second vector (or the scalar, in its first element) and p the
 // precision. The calls are macros so that the same text is used with a run-time
@@ -70,7 +70,6 @@ __attribute__((noinline)) static void run_case(precision_t prec, unsigned n,
                                                bool multi) {
     const unsigned core = snrt_cluster_core_idx();
     const bool compute = snrt_is_compute_core();
-    const unsigned w = words_of(n, prec);
     if (core == 0)
         for (unsigned i = 0; i < CAP; ++i) bg[i] = bp[i] = SENTINEL;
     snrt_cluster_hw_barrier();
@@ -84,9 +83,9 @@ __attribute__((noinline)) static void run_case(precision_t prec, unsigned n,
     snrt_cluster_hw_barrier();
     if (compute) {
         if (multi) {
-            P_MULTI(ba, bb, bp, w, prec);
+            P_MULTI(ba, bb, bp, n, prec);
         } else if (core == 0) {
-            P_CORE(ba, bb, bp, w, prec);
+            P_CORE(ba, bb, bp, n, prec);
         }
     }
     snrt_cluster_hw_barrier();
@@ -104,6 +103,18 @@ static void check(unsigned pi, unsigned n, bool multi, const char* what) {
                        pnames[pi], what, n, multi ? "8 cores" : "1 core", i,
                        bg[i], bp[i]);
             ++bad;
+        }
+    // Nothing may be written after the last word: the 64 bytes that follow.
+    const unsigned limit = words_of(n, precs[pi]) * 8;
+    for (unsigned i = limit; i < limit + 64 && i < CAP; ++i)
+        if (bp[i] != SENTINEL) {
+            if (bad < 2)
+                printf("  FAIL %s %s n=%u %s: byte %u after the last word was "
+                       "written (%02x)\n",
+                       pnames[pi], what, n, multi ? "8 cores" : "1 core", i,
+                       bp[i]);
+            ++bad;
+            break;
         }
     errors[pi][multi][part] += bad ? 1 : 0;
     ++checks[pi][multi][part];
@@ -153,9 +164,9 @@ int main() {
             snrt_cluster_hw_barrier();
             if (compute) {
                 if (multi) {
-                    P_MULTI(ba, bb, bp, (n + 1) / 2, FP32);
+                    P_MULTI(ba, bb, bp, n, FP32);
                 } else if (core == 0) {
-                    P_CORE(ba, bb, bp, (n + 1) / 2, FP32);
+                    P_CORE(ba, bb, bp, n, FP32);
                 }
             }
             snrt_cluster_hw_barrier();

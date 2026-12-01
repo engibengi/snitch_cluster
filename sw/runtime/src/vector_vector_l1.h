@@ -8,8 +8,8 @@
  *          - snrt_vv_<op>_auto_l1: on core 0 alone or on the eight cores,
  *            chosen by the length (snrt_vec_min_words_multicore());
  *          - snrt_vv_<op>_padded_core_l1, _padded_l1 and _padded_auto_l1: the
- *            same, with n in words, for buffers the caller has padded to whole
- *            words; the lanes after the last element are computed and stored.
+ *            same, for buffers the caller has padded to whole words; the
+ *            lanes after the last element are computed and stored.
  *
  *          Common rules:
  *          - the pointers are in L1 and eight-byte aligned; the output pointer
@@ -206,8 +206,8 @@ SNRT_VEC_INLINE void snrt_vv_words(snrt_vv_op_t op, precision_t precision,
  *        @p core of 2^@p cores_log2 (one core alone: 0, 0).
  * @details Core c takes the words c, c + cores, c + 2*cores, ...
  *          (snrt_vec_split_interleaved()); the partial word goes to
- *          snrt_vec_tail_owner(). With @p padded, n is in words and there is
- *          no partial word. A core outside the range (the DMA core) does
+ *          snrt_vec_tail_owner(). With @p padded, the partial word is computed
+ *          whole, as a full word. A core outside the range (the DMA core) does
  *          nothing.
  *
  *          The partial word is computed before the stream, from the vectors
@@ -226,7 +226,8 @@ SNRT_VEC_INLINE bool snrt_vv_impl(snrt_vv_op_t op, const void* a, const void* b,
     if (core >= ((size_t)1 << cores_log2)) return true;
 
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
-    const size_t words = padded ? n : n >> lanes_log2;
+    const size_t words =
+        (n + (padded ? ((size_t)1 << lanes_log2) - 1 : 0)) >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
 
     // Words core, core + cores, ... below `words`.
@@ -285,8 +286,8 @@ SNRT_VEC_INLINE bool snrt_vv_auto_run(snrt_vv_op_t op, const void* a,
  * @brief Implementation of the _auto functions: picks one core or eight, then
  *        snrt_vv_auto_run().
  * @details The partial word is tested first: without one, the padded code
- *          runs (n in words), so a whole-word call takes one branch before
- *          the folded code. The choice of cores is the one of the general
+ *          runs, so a whole-word call takes one branch before the folded
+ *          code. The choice of cores is the one of the general
  *          function.
  */
 SNRT_VEC_INLINE bool snrt_vv_auto_impl(snrt_vv_op_t op,
@@ -296,8 +297,7 @@ SNRT_VEC_INLINE bool snrt_vv_auto_impl(snrt_vv_op_t op,
     const bool multi = snrt_vec_use_multicore(cls, n, precision, padded);
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
     if (padded || (n & (((size_t)1 << lanes_log2) - 1)) == 0)
-        return snrt_vv_auto_run(op, a, b, c, padded ? n : n >> lanes_log2,
-                                precision, multi, true);
+        return snrt_vv_auto_run(op, a, b, c, n, precision, multi, true);
     return snrt_vv_auto_run(op, a, b, c, n, precision, multi, false);
 }
 
@@ -337,7 +337,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_add_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_add_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -366,7 +366,7 @@ SNRT_VEC_INLINE bool snrt_vv_add_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_add_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_add_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_add_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -404,7 +404,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_sub_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_sub_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -433,7 +433,7 @@ SNRT_VEC_INLINE bool snrt_vv_sub_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_sub_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_sub_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_sub_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -471,7 +471,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_mul_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_mul_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -500,7 +500,7 @@ SNRT_VEC_INLINE bool snrt_vv_mul_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_mul_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_mul_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_mul_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -538,7 +538,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_div_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_div_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -567,7 +567,7 @@ SNRT_VEC_INLINE bool snrt_vv_div_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_div_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_div_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_div_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -607,7 +607,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_min_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_min_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -636,7 +636,7 @@ SNRT_VEC_INLINE bool snrt_vv_min_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_min_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_min_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_min_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -676,7 +676,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_max_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_max_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_core_l1(const void* a, const void* b,
                                                  void* c, size_t n,
@@ -705,7 +705,7 @@ SNRT_VEC_INLINE bool snrt_vv_max_auto_l1(const void* a, const void* b, void* c,
 }
 
 /**
- * @brief Like snrt_vv_max_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_max_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_max_padded_auto_l1(const void* a, const void* b,
                                                 void* c, size_t n,
@@ -888,7 +888,8 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_impl(const void* alpha, const void* x,
     if (core >= ((size_t)1 << cores_log2)) return true;
 
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
-    const size_t words = padded ? n : n >> lanes_log2;
+    const size_t words =
+        (n + (padded ? ((size_t)1 << lanes_log2) - 1 : 0)) >> lanes_log2;
     const size_t tail = padded ? 0 : n & (((size_t)1 << lanes_log2) - 1);
     const size_t count = snrt_vec_split_interleaved(words, core, cores_log2);
     const size_t offset = core * sizeof(uint64_t);
@@ -954,9 +955,8 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_auto_impl(const void* alpha, const void* x,
         snrt_vec_use_multicore(SNRT_VEC_COST_AXPY, n, precision, padded);
     const size_t lanes_log2 = snrt_vec_lanes_log2(precision);
     if (padded || (n & (((size_t)1 << lanes_log2) - 1)) == 0)
-        return snrt_vv_axpy_auto_run(alpha, x, y, z,
-                                     padded ? n : n >> lanes_log2, precision,
-                                     multi, true);
+        return snrt_vv_axpy_auto_run(alpha, x, y, z, n, precision, multi,
+                                     true);
     return snrt_vv_axpy_auto_run(alpha, x, y, z, n, precision, multi, false);
 }
 
@@ -990,7 +990,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief Like snrt_vv_axpy_core_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_axpy_core_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_padded_core_l1(const void* alpha,
                                                  const void* x, const void* y,
@@ -1020,7 +1020,7 @@ SNRT_VEC_INLINE bool snrt_vv_axpy_auto_l1(const void* alpha, const void* x,
 }
 
 /**
- * @brief Like snrt_vv_axpy_auto_l1(), with n in words, on padded buffers.
+ * @brief Like snrt_vv_axpy_auto_l1(), on padded buffers.
  */
 SNRT_VEC_INLINE bool snrt_vv_axpy_padded_auto_l1(const void* alpha,
                                                  const void* x, const void* y,

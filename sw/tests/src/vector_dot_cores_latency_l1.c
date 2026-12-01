@@ -37,7 +37,7 @@ static const unsigned time_words[] = {
 #define N_TIME (sizeof(time_words) / sizeof(time_words[0]))
 
 // One call: MODE 0 one core, 1 eight cores, 2 automatic; the general function
-// (n elements) or the padded one (n words). Constants, so that each timed
+// or the padded one. Constants, so that each timed
 // function holds only the code of the function it times.
 template <precision_t P, snrt_acc_t M, unsigned MODE, bool PADDED>
 static inline __attribute__((always_inline)) void dot_call(
@@ -117,22 +117,20 @@ static void time_config(const char* name, uint8_t* a, uint8_t* b,
         unsigned t[6];
         for (unsigned m = 0; m < 3; ++m) {
             t[m] = time_call<P, M>(m, false, a, b, scratch, res, n);
-            // Whole words, through the function for whole words.
-            t[3 + m] =
-                time_call<P, M>(m, true, a, b, scratch, res, time_words[w]);
+            t[3 + m] = time_call<P, M>(m, true, a, b, scratch, res, n);
         }
         if (core0)
             printf("  %5u  %7u   %7u   %7u   %8u  %8u  %8u\n", time_words[w],
                    t[0], t[1], t[2], t[3], t[4], t[5]);
     }
-    // Vectors with a partial last word: the general function gets `words`
-    // words plus 1 element, and plus the most elements that still leave the
-    // word partial; the padded function gets the vector as the caller would
-    // pad it, one word more (`words + 1`). The rows above have no partial
-    // word, so the general function only carries the (unused) tail code there.
+    // Vectors with a partial last word: `words` words plus 1 element, and plus
+    // the most elements that still leave the word partial; for the padded
+    // function, in buffers the caller has padded. The rows above have no
+    // partial word, so the general function only carries the (unused) tail
+    // code there.
     if (lanes > 1) {
         if (core0)
-            printf("  with a partial word (words+elements; padded: words+1)\n");
+            printf("  with a partial word (words+elements)\n");
         static const unsigned tail_words[2] = {16, 1024};
         for (unsigned w = 0; w < 2; ++w)
             for (unsigned k = 0; k < 2; ++k) {
@@ -142,8 +140,7 @@ static void time_config(const char* name, uint8_t* a, uint8_t* b,
                 unsigned t[6];
                 for (unsigned m = 0; m < 3; ++m) {
                     t[m] = time_call<P, M>(m, false, a, b, scratch, res, n);
-                    t[3 + m] = time_call<P, M>(m, true, a, b, scratch, res,
-                                               tail_words[w] + 1);
+                    t[3 + m] = time_call<P, M>(m, true, a, b, scratch, res, n);
                 }
                 if (core0)
                     printf("  %4u+%ue %6u   %7u   %7u   %8u  %8u  %8u\n",

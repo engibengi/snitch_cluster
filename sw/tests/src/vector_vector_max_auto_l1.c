@@ -8,5 +8,5 @@
 #define TEST_CLASS SNRT_VEC_COST_SIMPLE
 #define G_MULTI(a, b, c, n, p) snrt_vv_max_l1(a, b, c, n, p)
 #define A_AUTO(a, b, c, n, p) snrt_vv_max_auto_l1(a, b, c, n, p)
-#define PA_AUTO(a, b, c, w, p) snrt_vv_max_padded_auto_l1(a, b, c, w, p)
+#define PA_AUTO(a, b, c, n, p) snrt_vv_max_padded_auto_l1(a, b, c, n, p)
 #include "auto_test_common.h"

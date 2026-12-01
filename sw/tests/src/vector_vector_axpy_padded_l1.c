@@ -8,6 +8,6 @@
 #define Y(b) ((const uint8_t*)(b) + 8)
 #define G_CORE(a, b, c, n, p) snrt_vv_axpy_core_l1(b, a, Y(b), c, n, p)
 #define G_MULTI(a, b, c, n, p) snrt_vv_axpy_l1(b, a, Y(b), c, n, p)
-#define P_CORE(a, b, c, w, p) snrt_vv_axpy_padded_core_l1(b, a, Y(b), c, w, p)
-#define P_MULTI(a, b, c, w, p) snrt_vv_axpy_padded_l1(b, a, Y(b), c, w, p)
+#define P_CORE(a, b, c, n, p) snrt_vv_axpy_padded_core_l1(b, a, Y(b), c, n, p)
+#define P_MULTI(a, b, c, n, p) snrt_vv_axpy_padded_l1(b, a, Y(b), c, n, p)
 #include "padded_test_common.h"

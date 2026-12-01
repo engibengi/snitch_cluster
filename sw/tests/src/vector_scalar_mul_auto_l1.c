@@ -8,5 +8,5 @@
 #define TEST_CLASS SNRT_VEC_COST_SIMPLE
 #define G_MULTI(a, b, c, n, p) snrt_vs_mul_l1(a, b, c, n, p)
 #define A_AUTO(a, b, c, n, p) snrt_vs_mul_auto_l1(a, b, c, n, p)
-#define PA_AUTO(a, b, c, w, p) snrt_vs_mul_padded_auto_l1(a, b, c, w, p)
+#define PA_AUTO(a, b, c, n, p) snrt_vs_mul_padded_auto_l1(a, b, c, n, p)
 #include "auto_test_common.h"

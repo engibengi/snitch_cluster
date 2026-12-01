@@ -9,5 +9,5 @@
 #define Y(b) ((const uint8_t*)(b) + 8)
 #define G_MULTI(a, b, c, n, p) snrt_vv_axpy_l1(b, a, Y(b), c, n, p)
 #define A_AUTO(a, b, c, n, p) snrt_vv_axpy_auto_l1(b, a, Y(b), c, n, p)
-#define PA_AUTO(a, b, c, w, p) snrt_vv_axpy_padded_auto_l1(b, a, Y(b), c, w, p)
+#define PA_AUTO(a, b, c, n, p) snrt_vv_axpy_padded_auto_l1(b, a, Y(b), c, n, p)
 #include "auto_test_common.h"

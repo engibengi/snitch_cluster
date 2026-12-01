@@ -33,11 +33,11 @@ __attribute__((noinline)) static void call(const uint8_t* a, const uint8_t* b,
                                            uint8_t* c, const void* alpha,
                                            size_t words) {
     if (F == F_VV) {
-        snrt_vv_add_padded_l1(a, b, c, words, P);
+        snrt_vv_add_padded_l1(a, b, c, words * (8 / P), P);
     } else if (F == F_AXPY) {
-        snrt_vv_axpy_padded_l1(alpha, a, b, c, words, P);
+        snrt_vv_axpy_padded_l1(alpha, a, b, c, words * (8 / P), P);
     } else if (F == F_VS) {
-        snrt_vs_add_padded_l1(a, alpha, c, words, P);
+        snrt_vs_add_padded_l1(a, alpha, c, words * (8 / P), P);
     } else {
         // Contiguous split: the first words % 8 cores take one word more.
         if (!snrt_vec_is_compute_core()) return;

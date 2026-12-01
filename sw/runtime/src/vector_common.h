@@ -151,16 +151,12 @@ SNRT_VEC_INLINE size_t snrt_vec_min_words_multicore(snrt_vec_cost_class_t cls,
 
 /**
  * @brief True if the _auto functions use eight cores for @p n.
- * @param n Elements, or words with @p padded (a partial last word counts as a
- *          word).
  */
 SNRT_VEC_INLINE bool snrt_vec_use_multicore(snrt_vec_cost_class_t cls, size_t n,
                                             precision_t precision,
                                             bool padded) {
-    const size_t words =
-        padded ? n
-               : (n + snrt_vec_lanes(precision) - 1) >>
-                     snrt_vec_lanes_log2(precision);
+    const size_t words = (n + snrt_vec_lanes(precision) - 1) >>
+                         snrt_vec_lanes_log2(precision);
     return words >= snrt_vec_min_words_multicore(cls, precision, padded);
 }
 
