@@ -287,8 +287,7 @@ SNRT_VEC_INLINE bool snrt_vv_auto_run(snrt_vv_op_t op, const void* a,
  *        snrt_vv_auto_run().
  * @details The partial word is tested first: without one, the padded code
  *          runs, so a whole-word call takes one branch before the folded
- *          code. The choice of cores is the one of the general
- *          function.
+ *          code. The choice of cores is the one of the general function.
  */
 SNRT_VEC_INLINE bool snrt_vv_auto_impl(snrt_vv_op_t op,
                                        snrt_vec_cost_class_t cls, const void* a,

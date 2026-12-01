@@ -37,8 +37,8 @@ static const unsigned time_words[] = {
 #define N_TIME (sizeof(time_words) / sizeof(time_words[0]))
 
 // One call: MODE 0 one core, 1 eight cores, 2 automatic; the general function
-// or the padded one. Constants, so that each timed
-// function holds only the code of the function it times.
+// or the padded one. Constants, so that each timed function holds only the
+// code of the function it times.
 template <precision_t P, snrt_acc_t M, unsigned MODE, bool PADDED>
 static inline __attribute__((always_inline)) void dot_call(
     const uint8_t* a, const uint8_t* b, void* scratch, uint8_t* res,

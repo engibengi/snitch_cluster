@@ -42,8 +42,8 @@
 //            plus the cost of the choice.
 //   pad1, pad8: the caller-padded library functions on one core and on eight
 //            (the partial last word of the tail rows is computed whole, and
-//            no tail code runs). Compare pad1 with
-//            lib1 and pad8 with lib8 on the tail rows: that is the gain.
+//            no tail code runs). Compare pad1 with lib1 and pad8 with lib8 on
+//            the tail rows: that is the gain.
 // A call is a separate non-inlined function in all columns, so the call
 // overhead is the same in all of them. Each cell is the mean of REPS calls
 // after one warm-up call. The data are 0x3C bytes, normal numbers in every
